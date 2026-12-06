@@ -1,6 +1,6 @@
 //! Per-console capture and input. Only the broker speaks RDP. Its authenticated
 //! local stream scopes the lifetime of capture, input and any virtual display.
-use super::{input::Receiver, wire, HEIGHT, WIDTH};
+use super::{input::Receiver, wire, Resolution};
 use crate::capture::{CaptureDisplay, SharedDesktopSize};
 use crate::{main_display, virtual_display};
 use anyhow::{ensure, Context, Result};
@@ -18,17 +18,17 @@ struct Screen {
     owned: Option<virtual_display::VirtualDisplay>,
 }
 
-fn matches_size(id: u32) -> bool {
+fn matches_size(id: u32, res: Resolution) -> bool {
     let display = CGDisplay::new(id);
     let size = display.bounds().size;
     display.is_active()
-        && size.width.round() == f64::from(WIDTH)
-        && size.height.round() == f64::from(HEIGHT)
+        && size.width.round() == f64::from(res.width)
+        && size.height.round() == f64::from(res.height)
 }
 
-fn existing_screen() -> Option<u32> {
+fn existing_screen(res: Resolution) -> Option<u32> {
     let main = CGDisplay::main().id;
-    if matches_size(main) {
+    if matches_size(main, res) {
         return Some(main);
     }
     // A running macrdp may already own the intended virtual display. Never
@@ -36,7 +36,7 @@ fn existing_screen() -> Option<u32> {
     virtual_display::online_display_ids()
         .into_iter()
         .find(|&id| {
-            matches_size(id)
+            matches_size(id, res)
                 && virtual_display::online_display(id).identity.vendor == virtual_display::VENDOR_ID
         })
 }
@@ -50,7 +50,7 @@ impl Screen {
         }
     }
 
-    async fn acquire(login: bool, create_display: bool) -> Result<Self> {
+    async fn acquire(login: bool, create_display: bool, res: Resolution) -> Result<Self> {
         tokio::task::spawn_blocking(|| {
             virtual_display::wake_displays_and_wait(Duration::from_secs(2));
         })
@@ -63,18 +63,18 @@ impl Screen {
         // The installed user agent may be starting at the same time. Allow
         // its panel to register before considering another virtual display.
         for _ in 0..20 {
-            if let Some(id) = existing_screen() {
+            if let Some(id) = existing_screen(res) {
                 return Ok(Self::borrow(id));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if let Some(id) = existing_screen() {
+        if let Some(id) = existing_screen(res) {
             return Ok(Self::borrow(id));
         }
         if !create_display {
             return Ok(Self::borrow(CGDisplay::main().id));
         }
-        let (w, h) = (u32::from(WIDTH), u32::from(HEIGHT));
+        let (w, h) = (u32::from(res.width), u32::from(res.height));
         main_display::set_physical_main(CGDisplay::main().id);
         virtual_display::set_panel_size_px(w, h);
         let mut panel = virtual_display::VirtualDisplay::new(w, h, 60, false, 1)
@@ -105,7 +105,11 @@ async fn input(mut read: OwnedReadHalf, mut controls: Receiver) -> Result<()> {
     }
 }
 
-async fn video(mut write: OwnedWriteHalf, mut updates: impl RdpServerDisplayUpdates) -> Result<()> {
+async fn video(
+    res: Resolution,
+    mut write: OwnedWriteHalf,
+    mut updates: impl RdpServerDisplayUpdates,
+) -> Result<()> {
     let mut first = true;
     while let Some(update) = updates.next_update().await? {
         match update {
@@ -116,10 +120,10 @@ async fn video(mut write: OwnedWriteHalf, mut updates: impl RdpServerDisplayUpda
                     "expected BGRA pixels"
                 );
                 ensure!(
-                    !first || (b.x, b.y, w, h) == (0, 0, WIDTH, HEIGHT),
+                    !first || (b.x, b.y, w, h) == (0, 0, res.width, res.height),
                     "first console frame must cover the entire desktop"
                 );
-                wire::send_frame(&mut write, b.x, b.y, w, h, b.stride.get(), &b.data).await?;
+                wire::send_frame(&mut write, res, b.x, b.y, w, h, b.stride.get(), &b.data).await?;
                 first = false;
             }
             DisplayUpdate::Resize(_) => anyhow::bail!("unexpected continuous desktop resize"),
@@ -129,16 +133,22 @@ async fn video(mut write: OwnedWriteHalf, mut updates: impl RdpServerDisplayUpda
     Ok(())
 }
 
-pub async fn run(login: bool, create_display: bool, mut stream: UnixStream) -> Result<()> {
+pub async fn run(
+    login: bool,
+    create_display: bool,
+    mut stream: UnixStream,
+    res: Resolution,
+) -> Result<()> {
     // No input is valid until the broker has a picture. Cancel setup on EOF
     // and never replay early keys into a future session.
     let startup = async {
-        let screen = Screen::acquire(login, create_display).await?;
-        let size = SharedDesktopSize::new(WIDTH, HEIGHT);
+        let screen = Screen::acquire(login, create_display, res).await?;
+        let size = SharedDesktopSize::new(res.width, res.height);
         // SCK configures size.letterbox before the input handler reads it.
-        let updates = CaptureDisplay::worker_updates(size.clone(), screen.id, screen.owned.is_some())
-            .await
-            .context("starting continuous capture")?;
+        let updates =
+            CaptureDisplay::worker_updates(size.clone(), screen.id, screen.owned.is_some())
+                .await
+                .context("starting continuous capture")?;
         let controls = Receiver::new(login, size, screen.id)?;
         while !controls.ready() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -160,6 +170,6 @@ pub async fn run(login: bool, create_display: bool, mut stream: UnixStream) -> R
     // delay session teardown. A cancelled operation closes the whole stream.
     tokio::select! {
         result = input(read, controls) => result,
-        result = video(write, updates) => result,
+        result = video(res, write, updates) => result,
     }
 }

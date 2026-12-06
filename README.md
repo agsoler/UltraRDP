@@ -2,7 +2,7 @@
 
 **One Windows Remote Desktop window from Mac login to desktop.** A personal fork of [macrdp](https://github.com/clintcan/macrdp) for a headless Apple silicon Mac on a trusted LAN.
 
-[Download the release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.1.0) · [Deployment and removal](https://github.com/agsoler/UltraRDP/blob/ultrardp/packaging/ultrardp/DEPLOY.md) · [Original macrdp documentation](https://github.com/agsoler/UltraRDP/blob/ultrardp/README.macrdp.md)
+[Download the release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.2.0) · [Deployment and removal](https://github.com/agsoler/UltraRDP/blob/ultrardp/packaging/ultrardp/DEPLOY.md) · [Original macrdp documentation](https://github.com/agsoler/UltraRDP/blob/ultrardp/README.macrdp.md)
 
 > **Shared as-is, without warranty or public support.** You're welcome to use, modify and redistribute it under the licences below. I built it for my own machine. Your mileage may vary. There is no update schedule, compatibility promise or commitment to review issues or patches.
 
@@ -13,12 +13,16 @@ A dedicated, unprivileged process owns the TLS/NLA connection and H.264 stream. 
 | Setting | This release |
 | --- | --- |
 | Client | Windows Remote Desktop Connection (mstsc), H.264 capable |
-| Display | Fixed 3038 × 1520 RDP surface. The login display is scaled to fit. The desktop requests a native virtual display. |
+| Display | The client chooses a size at connect time. The template requests 1920 × 1080. A server override can fix the size. |
 | Network | One explicit private IPv4 address, same /24 clients only, TCP 3393 by default |
 | Identity | One local Mac account. A separate RDP password protects the connection. |
 | Included | Screen, pointer and keyboard. No clipboard, audio, device or drive redirection. |
 
 The prototype completed a headless restart, login and desktop handoff on a Mac Studio with macOS 27.2 and Windows Remote Desktop. The public build moves the account, IP and port into an installer-created file. The app and helper are ad hoc signed. The driver is the original vendor package. **This installs privileged software.** Keep independent recovery access. FileVault preboot unlock is outside the scope of this server.
+
+## Change settings
+
+Edit `desktopwidth` and `desktopheight` in the Windows `.rdp` file and reconnect. The size stays constant from login through the desktop. To change the separate RDP password on the Mac, run `sudo "/Library/Application Support/UltraRDP/configure.sh" password` and restart the broker from SSH or a local console. See [password and display instructions](https://github.com/agsoler/UltraRDP/blob/ultrardp/packaging/ultrardp/DEPLOY.md#change-the-rdp-password).
 
 ## Build from source
 
@@ -35,7 +39,7 @@ bash packaging/macrdp-vhid/build.sh
 bash packaging/ultrardp/package.sh
 ```
 
-The output is `target/UltraRDP-0.1.0-arm64.zip` with a default Cargo target directory. Packaging expects a fresh output folder. The independent [driver package](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/blob/a6c894ee08af4a4d3502ff73377cd22f0f058655/dist/Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg) is a separate release asset. The underlying executable still reports macrdp 0.15.0. Use the app bundle version to identify UltraRDP.
+The output is `target/UltraRDP-0.2.0-arm64.zip` with a default Cargo target directory. Packaging expects a fresh output folder. The independent [driver package](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/blob/a6c894ee08af4a4d3502ff73377cd22f0f058655/dist/Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg) is a separate release asset. The underlying executable still reports macrdp 0.15.0. Use the app bundle version to identify UltraRDP.
 
 ## Credit and licences
 

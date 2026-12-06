@@ -3,6 +3,7 @@
 //! Neither the login agent nor the desktop agent knows the RDP credential.
 mod display;
 mod input;
+mod resolution;
 mod wire;
 mod worker;
 
@@ -25,8 +26,7 @@ use tokio::{
     time::sleep,
 };
 
-const WIDTH: u16 = 3038;
-const HEIGHT: u16 = 1520;
+use resolution::{Resolution, Session};
 const BASE: &str = "/Library/Application Support/UltraRDP";
 type Packet = [u8; 16];
 type Feed = watch::Sender<Option<Arc<wire::Frame>>>;
@@ -61,6 +61,7 @@ struct Settings {
     username: String,
     address: Ipv4Addr,
     port: u16,
+    fixed: Option<Resolution>,
 }
 
 impl Settings {
@@ -78,9 +79,12 @@ impl Settings {
         let mut lines = contents.lines();
         let username = lines.next().context("missing account")?;
         ensure!(
-            !username.is_empty() && username.len() <= 64
+            !username.is_empty()
+                && username.len() <= 64
                 && username.as_bytes()[0].is_ascii_alphanumeric()
-                && username.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+                && username
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
             "invalid account name"
         );
         let address: Ipv4Addr = lines.next().context("missing address")?.parse()?;
@@ -89,8 +93,20 @@ impl Settings {
             "use a private IPv4 host address on a /24 LAN"
         );
         let port: u16 = lines.next().context("missing port")?.parse()?;
-        ensure!(port >= 1024 && lines.next().is_none(), "bad port or extra fields");
-        Ok(Self { username: username.into(), address, port })
+        let fixed = match lines.next() {
+            None | Some("auto") => None,
+            Some(value) => Some(Resolution::parse(value)?),
+        };
+        ensure!(
+            port >= 1024 && lines.next().is_none(),
+            "bad port or extra fields"
+        );
+        Ok(Self {
+            username: username.into(),
+            address,
+            port,
+            fixed,
+        })
     }
 }
 
@@ -138,7 +154,7 @@ impl RdpServerInputHandler for Route {
 async fn follow_console(
     base: PathBuf,
     user: u32,
-    mut active: watch::Receiver<bool>,
+    mut active: watch::Receiver<Option<Session>>,
     pictures: Feed,
     route: Route,
     first_frame_limit: Duration,
@@ -147,7 +163,10 @@ async fn follow_console(
     loop {
         route.disconnect();
         pictures.send_replace(None);
-        active.wait_for(|v| *v).await?;
+        let session = active
+            .wait_for(Option::is_some)
+            .await?
+            .expect("active session");
         let Some(who) = console().filter(|id| *id == 0 || *id == user) else {
             sleep(Duration::from_millis(200)).await;
             continue;
@@ -159,7 +178,7 @@ async fn follow_console(
                 continue;
             }
         };
-        if console() != Some(who) || !*active.borrow() {
+        if console() != Some(who) || *active.borrow() != Some(session) {
             continue;
         }
         epoch += 1;
@@ -167,6 +186,7 @@ async fn follow_console(
         let (r, mut w) = stream.into_split();
         let mut changed = pictures.subscribe();
         let control = async {
+            w.write_all(&session.size.header()).await?;
             tokio::time::timeout(
                 first_frame_limit,
                 changed.wait_for(|f| f.as_ref().is_some_and(|f| f.epoch == epoch)),
@@ -191,7 +211,7 @@ async fn follow_console(
             biased;
             result=active.changed()=>{result?;},
             _=switch=>{},
-            result=wire::receive(r,&pictures,epoch)=>if let Err(e)=result{tracing::info!(%e,"frame source ended")},
+            result=wire::receive(r,&pictures,epoch,session)=>if let Err(e)=result{tracing::info!(%e,"frame source ended")},
             result=control=>if let Err(e)=result{tracing::info!(%e,"input stream ended")},
         }
         route.disconnect();
@@ -206,7 +226,12 @@ async fn serve(base: &Path, user: u32) -> Result<()> {
         unsafe { libc::geteuid() } != 0,
         "refusing a root RDP listener"
     );
-    let Settings { username, address, port } = Settings::read(base)?;
+    let Settings {
+        username,
+        address,
+        port,
+        fixed,
+    } = Settings::read(base)?;
     let state = base.join("broker");
     let secret = crate::read_password_file(&state.join("rdp.secret"))?;
     ensure!(
@@ -215,24 +240,31 @@ async fn serve(base: &Path, user: u32) -> Result<()> {
     );
     let tls = crate::make_tls_acceptor(&state, None, None)?;
     let (pictures, frames) = watch::channel(None);
-    let (active, connected) = watch::channel(false);
+    let (active, connected) = watch::channel(None);
     let route = Route::default();
     let rtt = Arc::new(AtomicU32::new(0));
-    let gfx = display::new_gfx(
-        crate::capture::SharedDesktopSize::new(WIDTH, HEIGHT),
-        rtt.clone(),
-    );
+    let initial = fixed.unwrap_or(Resolution::DEFAULT);
+    let shared = crate::capture::SharedDesktopSize::new(initial.width, initial.height);
+    let gfx = display::new_gfx(shared.clone(), rtt.clone());
     let activity = display::Activity::new(active);
-    let display = display::make(frames, gfx.clone(), activity.clone());
+    let display = display::make(frames, gfx.clone(), activity.clone(), shared, fixed);
+    let client_limit = fixed.is_none().then_some(ironrdp_server::DesktopSize {
+        width: Resolution::MAX_EDGE,
+        height: Resolution::MAX_EDGE,
+    });
     let guard =
         crate::auth_guard::AuthGuardHandler::from_env().context("authentication guard required")?;
-    let hooks =
-        crate::conn_hooks::ConnectionHooks::new(vec![Box::new(Lan(address)), guard, Box::new(activity)]);
+    let hooks = crate::conn_hooks::ConnectionHooks::new(vec![
+        Box::new(Lan(address)),
+        guard,
+        Box::new(activity),
+    ]);
     let mut server = RdpServer::builder()
         .with_addr(SocketAddr::from((address, port)))
         .with_hybrid(tls.acceptor, tls.spki_der)
         .with_input_handler(route.clone())
         .with_display_handler(display)
+        .with_honor_client_desktop_size(client_limit)
         .with_gfx_factory(Some(Box::new(gfx)))
         .with_bitmap_codecs(crate::bitmap_codecs())
         .with_connection_handler(Some(Box::new(hooks)))
@@ -267,11 +299,20 @@ async fn agent(base: &Path, login: bool, create_display: bool, broker: u32, me: 
     // kernel verifies the other process's dedicated service uid.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (mut stream, _) = listener.accept().await?;
         if peer(&stream, broker).is_err() || console() != Some(me) {
             continue;
         }
-        if let Err(e) = worker::run(login, create_display, stream).await {
+        let Ok(Ok(size)) =
+            tokio::time::timeout(Duration::from_secs(3), Resolution::read(&mut stream)).await
+        else {
+            tracing::warn!("missing or invalid console size");
+            continue;
+        };
+        if console() != Some(me) {
+            continue;
+        }
+        if let Err(e) = worker::run(login, create_display, stream, size).await {
             tracing::warn!(error=%e,"console worker stopped");
             sleep(Duration::from_millis(500)).await;
         }
@@ -335,7 +376,7 @@ mod tests {
         fs::create_dir(&base).unwrap();
         fs::create_dir(base.join("desktop")).unwrap();
         let listener = UnixListener::bind(&path).unwrap();
-        let (active, connected) = watch::channel(false);
+        let (active, connected) = watch::channel(None);
         let (pictures, mut frames) = watch::channel(None);
         let route = Route::default();
         let task = tokio::spawn(follow_console(
@@ -347,19 +388,25 @@ mod tests {
             Duration::from_millis(500),
         ));
         let result = timeout(Duration::from_secs(5), async {
-            active.send_replace(true);
+            let session = Session {
+                id: 1,
+                size: Resolution::new(1366, 768).unwrap(),
+            };
+            active.send_replace(Some(session));
             // A worker that connects but never produces pixels must lose
             // its lease without seeing input or losing the Windows session.
             let (mut silent, _) = listener.accept().await.unwrap();
+            assert_eq!(Resolution::read(&mut silent).await.unwrap(), session.size);
             route.send(Some([42; 16]));
             let mut held = [0; 16];
             assert_eq!(silent.read(&mut held).await.unwrap(), 0);
             assert!(route.0.lock().unwrap().is_none());
-            assert!(*active.borrow());
+            assert_eq!(*active.borrow(), Some(session));
             for epoch in [2, 3] {
                 let (mut sock, _) = listener.accept().await.unwrap();
+                assert_eq!(Resolution::read(&mut sock).await.unwrap(), session.size);
                 let frame = [epoch as u8; 4];
-                wire::send_frame(&mut sock, 0, 0, 1, 1, 4, &frame)
+                wire::send_frame(&mut sock, session.size, 0, 0, 1, 1, 4, &frame)
                     .await
                     .unwrap();
                 frames
@@ -378,7 +425,7 @@ mod tests {
                 frames.wait_for(Option::is_none).await.unwrap();
                 assert!(route.0.lock().unwrap().is_none());
                 route.send(Some([99; 16]));
-                assert!(*active.borrow());
+                assert_eq!(*active.borrow(), Some(session));
             }
         })
         .await;
@@ -409,6 +456,15 @@ mod tests {
         let ok = Settings::parse("operator\n10.42.7.2\n3393\n").unwrap();
         assert_eq!(ok.username, "operator");
         assert_eq!(ok.port, 3393);
+        assert_eq!(ok.fixed, None);
+        for (mode, expected) in [
+            ("auto", None),
+            ("2560x1440", Some(Resolution::new(2560, 1440).unwrap())),
+        ] {
+            let conf = format!("operator\n10.42.7.2\n3393\n{mode}\n");
+            assert_eq!(Settings::parse(&conf).unwrap().fixed, expected);
+            assert!(Settings::parse(&(conf + "more\n")).is_err());
+        }
         for bad in [
             "operator\n0.0.0.0\n3393",
             "operator\n8.8.8.8\n3393",

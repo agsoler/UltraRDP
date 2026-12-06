@@ -4,7 +4,7 @@ set -euo pipefail
 umask 022
 cd "$(dirname "$0")/../.."
 target=${CARGO_TARGET_DIR:-target}
-out="$target/UltraRDP-0.1.0-arm64"
+out="$target/UltraRDP-0.2.0-arm64"
 src=packaging/ultrardp
 app="$out/UltraRDP.app"
 bin="$app/Contents/MacOS/UltraRDP"
@@ -23,11 +23,12 @@ while IFS= read -r path; do
 done <<< "$paths"
 codesign --force --sign - --timestamp=none --identifier local.ultrardp.helper "$out/macrdp-vhid"
 codesign --force --sign - --timestamp=none "$app"
-install -m 755 "$src"/{install,uninstall}.sh "$out/"
+install -m 755 "$src"/{install,uninstall,upgrade,configure}.sh "$out/"
 install -m 644 "$src"/licenses/*.txt LICENSE-MIT LICENSE-APACHE "$out/licenses/"
 install -m 644 README.md "$src"/{DEPLOY.md,UltraRDP.rdp} "$out/"
 find "$out" -type d -exec chmod 755 {} +
 "$out/install.sh" --check
+"$out/upgrade.sh" --check
 "$bin" --version
-(cd "$target" && /usr/bin/zip -qrX UltraRDP-0.1.0-arm64.zip UltraRDP-0.1.0-arm64)
+(cd "$target" && /usr/bin/zip -qrX UltraRDP-0.2.0-arm64.zip UltraRDP-0.2.0-arm64)
 echo "Release archive in $target"

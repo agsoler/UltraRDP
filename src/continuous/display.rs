@@ -1,7 +1,7 @@
 //! The RDP surface belongs to the connection, not to either macOS session.
 //! Switching capture workers changes pixels and forces an IDR on that surface.
 
-use super::{wire::Frame, HEIGHT, WIDTH};
+use super::{wire::Frame, Resolution, Session};
 use crate::{capture::SharedDesktopSize, h264::Gfx};
 use ironrdp_server::{
     DesktopSize, DisplayContext, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates,
@@ -13,15 +13,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{sleep, sleep_until, Instant};
 
-const STRIDE: usize = WIDTH as usize * 4;
-const PIXELS: usize = STRIDE * HEIGHT as usize;
 const FPS: u32 = 60;
 const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
-const DESKTOP: DesktopSize = DesktopSize {
-    width: WIDTH,
-    height: HEIGHT,
-};
-
 type Frames = watch::Receiver<Option<Arc<Frame>>>;
 
 // A same-size EGFX repair replaces the update stream inside one connection.
@@ -29,36 +22,39 @@ type Frames = watch::Receiver<Option<Arc<Frame>>>;
 // an expired repair can end a hold. Stale drops cannot cancel newer streams.
 #[derive(Clone)]
 pub struct Activity {
-    tx: watch::Sender<bool>,
+    tx: watch::Sender<Option<Session>>,
     generation: Arc<Mutex<u64>>,
 }
 impl Activity {
-    pub fn new(tx: watch::Sender<bool>) -> Self {
+    pub fn new(tx: watch::Sender<Option<Session>>) -> Self {
         Self {
             tx,
             generation: Default::default(),
         }
     }
-    fn begin(&self) -> u64 {
+    fn begin(&self, size: Resolution) -> (u64, Session) {
         let mut g = self.generation.lock().unwrap();
         *g += 1;
+        let session = Session { id: *g, size };
         self.tx.send_if_modified(|active| {
-            let was = *active;
-            *active = true;
-            !was
+            if active.is_some() {
+                return false;
+            }
+            *active = Some(session);
+            true
         });
-        *g
+        (*g, self.tx.borrow().expect("active stream"))
     }
     fn end(&self, generation: u64) {
         let g = self.generation.lock().unwrap();
         if *g == generation {
-            self.tx.send_replace(false);
+            self.tx.send_replace(None);
         }
     }
     fn reset(&self) {
         let mut g = self.generation.lock().unwrap();
         *g += 1;
-        self.tx.send_replace(false);
+        self.tx.send_replace(None);
     }
 }
 impl ironrdp_server::ConnectionHandler for Activity {
@@ -68,7 +64,6 @@ impl ironrdp_server::ConnectionHandler for Activity {
 }
 
 pub fn new_gfx(size: SharedDesktopSize, link_rtt_ms: Arc<AtomicU32>) -> Gfx {
-    size.set(WIDTH, HEIGHT);
     // The continuous server uses TCP only. Share the same RTT measurement
     // with macrdp's presentation watchdog as the normal server does.
     Gfx::new(
@@ -91,24 +86,53 @@ pub struct Display {
     frames: Frames,
     gfx: Gfx,
     active: Activity,
+    shared: SharedDesktopSize,
+    fixed: Option<Resolution>,
+    negotiated: Option<Resolution>,
 }
 
-pub fn make(frames: Frames, gfx: Gfx, active: Activity) -> Display {
+pub fn make(
+    frames: Frames,
+    gfx: Gfx,
+    active: Activity,
+    shared: SharedDesktopSize,
+    fixed: Option<Resolution>,
+) -> Display {
     Display {
         frames,
         gfx,
         active,
+        shared,
+        fixed,
+        negotiated: Some(fixed.unwrap_or(Resolution::DEFAULT)),
     }
 }
 
 #[async_trait::async_trait]
 impl RdpServerDisplay for Display {
     async fn size(&mut self) -> DesktopSize {
-        DESKTOP
+        self.negotiated.unwrap_or(Resolution::DEFAULT).desktop()
     }
 
-    async fn request_initial_size(&mut self, _: DesktopSize) -> DesktopSize {
-        DESKTOP
+    async fn request_initial_size(&mut self, client: DesktopSize) -> DesktopSize {
+        // A graphics reactivation and the login handoff retain the same size.
+        // A new authenticated connection resets Activity before negotiation.
+        let current = *self.active.tx.borrow();
+        self.negotiated = current
+            .map(|s| s.size)
+            .or(self.fixed)
+            .or_else(|| Resolution::requested(client).ok());
+        let chosen = self.negotiated.unwrap_or(Resolution::DEFAULT);
+        self.shared.set(chosen.width, chosen.height);
+        tracing::info!(
+            requested_width = client.width,
+            requested_height = client.height,
+            width = chosen.width,
+            height = chosen.height,
+            accepted = self.negotiated.is_some(),
+            "UltraRDP initial size"
+        );
+        chosen.desktop()
     }
 
     async fn updates(
@@ -116,11 +140,18 @@ impl RdpServerDisplay for Display {
         ctx: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         let now = Instant::now();
+        let size = self.negotiated.ok_or_else(|| {
+            crate::capture::display_error(anyhow::anyhow!(
+                "unsupported client dimensions; select a supported desktop size"
+            ))
+        })?;
+        let (generation, session) = self.active.begin(size);
         let stream = Updates {
             frames: self.frames.clone(),
             gfx: self.gfx.clone(),
             active: self.active.clone(),
-            generation: self.active.begin(),
+            generation,
+            session,
             repairing: false,
             suppressed: ctx.display_suppressed,
             suppressed_since: None,
@@ -142,6 +173,7 @@ struct Updates {
     gfx: Gfx,
     active: Activity,
     generation: u64,
+    session: Session,
     repairing: bool,
     suppressed: Arc<AtomicBool>,
     suppressed_since: Option<Instant>,
@@ -179,24 +211,30 @@ impl Updates {
             // A change can race the flush timer. Count it as fresh even if
             // the timer won the select, so it gets its own trailing frames.
             self.dirty |= slot.has_changed();
-            slot.clone()
+            slot.clone().filter(|frame| frame.session == self.session)
         };
         let epoch = latest.as_ref().map(|f| f.epoch);
         let bgra = match latest.as_ref() {
             Some(f) => {
-                anyhow::ensure!(f.bgra.len() == PIXELS, "invalid continuous desktop size");
+                anyhow::ensure!(
+                    f.bgra.len() == self.session.size.bytes(),
+                    "invalid continuous desktop size"
+                );
                 f.bgra.as_slice()
             }
             None => {
                 // The outgoing desktop must disappear even if the next
                 // worker is delayed or cannot start at all.
-                self.black.resize(PIXELS, 0);
+                self.black.resize(self.session.size.bytes(), 0);
                 self.black.as_slice()
             }
         };
         let keyframe = self.force_idr || epoch != self.epoch;
         let flush = !self.dirty && !keyframe;
-        if !self.gfx.submit_bgra(bgra, STRIDE, keyframe, flush)? {
+        if !self
+            .gfx
+            .submit_bgra(bgra, self.session.size.stride(), keyframe, flush)?
+        {
             // Negotiation changed under us. Retry the current picture, even
             // if the capture worker never sends another update.
             self.negotiating_since = Some(Instant::now());
@@ -235,7 +273,7 @@ impl RdpServerDisplayUpdates for Updates {
             // a blank mstsc presentation. Keep the encoder and EGFX surface.
             if self.gfx.take_reactivate_request().is_some() {
                 self.repairing = true;
-                return Ok(Some(DisplayUpdate::Resize(DESKTOP)));
+                return Ok(Some(DisplayUpdate::Resize(self.session.size.desktop())));
             }
             if self.frames.has_changed().is_err() {
                 return Ok(None);
@@ -294,22 +332,60 @@ impl RdpServerDisplayUpdates for Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn client_size_survives_repair_but_a_reconnect_can_select_another_size() {
+        let (events, _) = watch::channel(None);
+        let active = Activity::new(events);
+        let (_, frames) = watch::channel(None);
+        let shared = SharedDesktopSize::new(1920, 1080);
+        let gfx = new_gfx(shared.clone(), Arc::new(AtomicU32::new(0)));
+        let mut display = make(frames, gfx, active.clone(), shared.clone(), None);
+        let wide = Resolution::new(3038, 1520).unwrap();
+        let hd = Resolution::DEFAULT;
+        assert_eq!(
+            display.request_initial_size(wide.desktop()).await,
+            wide.desktop()
+        );
+        let (generation, _) = active.begin(wide);
+        assert_eq!(
+            display.request_initial_size(hd.desktop()).await,
+            wide.desktop()
+        );
+        assert_eq!(shared.get(), (3038, 1520));
+        active.end(generation);
+        active.reset();
+        assert_eq!(
+            display.request_initial_size(hd.desktop()).await,
+            hd.desktop()
+        );
+        assert_eq!(shared.get(), (1920, 1080));
+        display.fixed = Some(wide);
+        assert_eq!(
+            display.request_initial_size(hd.desktop()).await,
+            wide.desktop()
+        );
+        assert_eq!(shared.get(), (3038, 1520));
+    }
+
     #[test]
     fn repair_preserves_worker_but_new_login_resets_it() {
-        let (tx, mut rx) = watch::channel(false);
+        let (tx, mut rx) = watch::channel(None);
         let activity = Activity::new(tx);
-        let first = activity.begin();
-        assert!(*rx.borrow_and_update());
-        let repair = activity.begin();
+        let (first, session) = activity.begin(Resolution::DEFAULT);
+        assert_eq!(*rx.borrow_and_update(), Some(session));
+        let (repair, same) = activity.begin(Resolution::DEFAULT);
+        assert_eq!(same, session);
         activity.end(first);
         assert!(!rx.has_changed().unwrap());
-        assert!(*rx.borrow());
+        assert_eq!(*rx.borrow(), Some(session));
         activity.reset();
-        assert!(!*rx.borrow_and_update());
-        let second = activity.begin();
+        assert!(rx.borrow_and_update().is_none());
+        let (second, next) = activity.begin(Resolution::new(2560, 1440).unwrap());
+        assert_ne!(next.id, session.id);
         activity.end(repair);
-        assert!(*rx.borrow());
+        assert_eq!(*rx.borrow(), Some(next));
         activity.end(second);
-        assert!(!*rx.borrow());
+        assert!(rx.borrow().is_none());
     }
 }

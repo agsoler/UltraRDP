@@ -1,6 +1,20 @@
-# Deploy UltraRDP 0.1.0
+# Deploy UltraRDP 0.2.0
 
 This is an unsupported personal build for one Apple silicon Mac, one local user and a trusted /24 LAN. Use it at your own risk. The installer adds a privileged login worker and a virtual input driver service. **Anyone with the RDP password can control the unlocked Mac.** Disconnecting does not lock it. Lock the Mac before you leave. Never forward this port to the Internet.
+
+## Upgrade from 0.1.0
+
+Keep SSH or a local console available. Download the [0.2.0 zip and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.2.0) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
+
+```sh
+grep '  UltraRDP-0.2.0-arm64.zip$' SHA256SUMS | shasum -a 256 -c -
+ditto -x -k UltraRDP-0.2.0-arm64.zip .
+cd UltraRDP-0.2.0-arm64
+./upgrade.sh --check
+sudo ./upgrade.sh
+```
+
+Stop if verification fails. The upgrade checks the installed version and helper, replaces the app and adds the configuration command. It keeps the existing password, certificate, account, settings and startup jobs. The running processes stay on the previous version until restart. The app identifier is unchanged, but macOS may still tie privacy grants to the old binary. Refresh the existing entry in both panes listed in section 3. Save work and restart the Mac, then follow section 4 with your existing profile.
 
 ## 1. Check the Mac and keep a way back in
 
@@ -12,17 +26,17 @@ This is an unsupported personal build for one Apple silicon Mac, one local user 
 
 ## 2. Download and verify
 
-Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.1.0) in one empty folder and change to that folder in Terminal.
+Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.2.0) in one empty folder and change to that folder in Terminal.
 
-- `UltraRDP-0.1.0-arm64.zip`
+- `UltraRDP-0.2.0-arm64.zip`
 - `Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg`
 - `SHA256SUMS`
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 pkgutil --check-signature Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg
-ditto -x -k UltraRDP-0.1.0-arm64.zip .
-cd UltraRDP-0.1.0-arm64
+ditto -x -k UltraRDP-0.2.0-arm64.zip .
+cd UltraRDP-0.2.0-arm64
 ./install.sh --check
 ```
 
@@ -39,11 +53,11 @@ sudo installer -pkg ../Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg -target /
 
 Approve **Karabiner-DriverKit-VirtualHIDDevice** in **System Settings → General → Login Items & Extensions → Driver Extensions**. The activation command may wait for that approval. Check `systemextensionsctl list` for **activated enabled**. Package 8.9.0 contains extension 1.8.0.
 
-Run the following in Terminal as the intended user. Replace the example address with the Mac's assigned LAN address. `id -un` prints the Mac short name. The last argument is optional.
+Run the following in Terminal as the intended user. Replace the example address with the Mac's assigned LAN address. `id -un` prints the Mac short name. The port and display mode are optional. Both default to the values shown.
 
 ```sh
 id -un
-sudo ./install.sh "$(id -un)" 10.42.7.20 3393
+sudo ./install.sh "$(id -un)" 10.42.7.20 3393 auto
 ```
 
 Enter your Mac administrator password at sudo, then set a separate, unique RDP password of at least 12 characters. The server stores it as plaintext in a mode 0600 file inside the service account's mode 0700 folder. Protect backups accordingly. The script refuses an existing installation. It does not enable automatic login or add firewall exceptions.
@@ -62,12 +76,47 @@ sudo openssl x509 -in '/Library/Application Support/UltraRDP/broker/cert.pem' -n
 
 1. Copy `UltraRDP.rdp` to Windows. Edit it as text. Replace `mac-host.local` with the Mac's name or address, `3393` with your port and `\operator` with a backslash followed by the Mac short name. It contains no saved password.
 2. Open the profile. Compare the certificate thumbprint with the matching algorithm above before trusting it. Use your **RDP password** for Windows authentication.
-3. At the Mac login window, use your **Mac password**. The original login display is scaled inside a 3038 × 1520 window. A short pause is expected while the desktop takes over. The window should stay open.
+3. At the Mac login window, use your **Mac password**. The original login display is scaled to fit the requested size. A short pause is expected while the desktop takes over. The window should stay open.
 4. Check pointing, dragging, typing, keyboard layout and reconnecting. The login handler maps Unicode events using a US layout. Check punctuation if using another layout. The desktop uses a matching display or creates a virtual one. There is no dynamic resolution switching.
+
+## Change the RDP password
+
+From SSH or a local Mac console, run the following. Enter the Mac administrator password at the sudo prompt if asked. Type the new, separate RDP password twice when prompted. Use 12 to 4095 UTF-8 bytes on a single line. Input stays hidden. The restart disconnects any active RDP session. It leaves your Mac login password, display settings and certificate intact.
+
+```sh
+sudo '/Library/Application Support/UltraRDP/configure.sh' password &&
+  sudo launchctl kickstart -k system/local.ultrardp.broker
+```
+
+Or use Windows PowerShell with your own Mac account and host name.
+
+```powershell
+ssh -t operator@mac-host.local "sudo '/Library/Application Support/UltraRDP/configure.sh' password && sudo launchctl kickstart -k system/local.ultrardp.broker"
+```
+
+Reconnect using the new RDP password. If Windows saved the previous password, edit or remove the matching TERMSRV entry in Credential Manager.
+
+## Choose a display size
+
+In the default `auto` mode, edit these lines in your Windows `.rdp` profile and reconnect. The supplied profile starts at 1920 × 1080.
+
+```text
+desktopwidth:i:2560
+desktopheight:i:1440
+```
+
+The size is negotiated once per connection and survives the transition from login to desktop. Dragging the window border does not change the remote resolution. Use even dimensions of at least 800 × 600, no more than 4096 pixels on either edge and at most 8,847,360 pixels total. The client request rounds odd edges down by one pixel for H.264. If a size fails, reconnect with the supplied profile dimensions.
+
+To lock the size on the Mac, run the following through SSH or a local console. Substitute `auto` for `2560x1440` to return control to the client. The broker restart disconnects RDP.
+
+```sh
+sudo '/Library/Application Support/UltraRDP/configure.sh' resolution 2560x1440 &&
+  sudo launchctl kickstart -k system/local.ultrardp.broker
+```
 
 ## 5. Diagnose or remove
 
-Configuration lives in `/Library/Application Support/UltraRDP/server.conf`. Its three lines are the short name, IPv4 address and port. Leave the account name unchanged after installation since ownership and the desktop agent depend on it. To change an address or port use `sudoedit` on this file and restart. Keep it owned by root with mode 0644.
+Configuration lives in `/Library/Application Support/UltraRDP/server.conf`. Its lines are the short name, IPv4 address, port and optional display mode. Three-line files from 0.1.0 default to `auto`. Leave the account name unchanged after installation since ownership and the desktop agent depend on it. To change an address or port use `sudoedit` on this file and restart. Keep it owned by root with mode 0644.
 
 ```sh
 systemextensionsctl list

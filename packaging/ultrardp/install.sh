@@ -27,15 +27,24 @@ bad=$(find "$app" ! -type d ! -type f -print)
    $(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist") == UltraRDP ]] || die 'Wrong application bundle.'
 codesign --verify --strict "$app"
 codesign --verify --strict macrdp-vhid
+[[ -f configure.sh && ! -L configure.sh ]] || die 'Missing or linked configuration tool.'
+/bin/bash -n configure.sh
 if [[ $# == 1 && "$1" == --check ]]; then
     echo 'Bundle, executable, helper and code signatures verified. No installation changes.'
     exit 0
 fi
-[[ $# == 2 || $# == 3 ]] || die "Usage: sudo ./install.sh <mac-short-name> <LAN-IPv4> [port]  or  ./install.sh --check"
+[[ $# -ge 2 && $# -le 4 ]] || die "Usage: sudo ./install.sh <mac-short-name> <LAN-IPv4> [port] [auto|WIDTHxHEIGHT]  or  ./install.sh --check"
 [[ $EUID == 0 ]] || die 'Run the installation with sudo.'
 user=$1
 ip=$2
 port=${3-3393}
+resolution=${4-auto}
+if [[ $resolution != auto ]]; then
+    [[ $resolution =~ ^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$ ]] || die 'Use auto or WIDTHxHEIGHT, for example 1920x1080.'
+    w=${BASH_REMATCH[1]} h=${BASH_REMATCH[2]}
+    (( w >= 800 && w <= 4096 && h >= 600 && h <= 4096 && w % 2 == 0 && h % 2 == 0 && w*h <= 8847360 )) ||
+        die 'Use even dimensions from 800x600 through 4096x4096 with at most 8847360 pixels.'
+fi
 [[ $user =~ ^[a-zA-Z][a-zA-Z0-9._-]{0,63}$ ]] || die 'Invalid local account short name.'
 uid=$(id -u "$user") || die 'Unknown account.'
 [[ $uid -ge 500 && $(dscl . -read "/Users/$user" UniqueID) == "UniqueID: $uid" ]] || die 'Choose a local, non-system account.'
@@ -78,7 +87,7 @@ done
 (( svc >= 300 )) || die 'No available service UID.'
 printf 'This grants remote control of the login screen and the unlocked desktop.\nUse a unique RDP password. Do not reuse your Mac password.\n'
 unset pass again
-IFS= read -r -s -p 'New RDP password (12+ characters): ' pass </dev/tty
+IFS= read -r -s -p 'New RDP password (12-4095 bytes): ' pass </dev/tty
 printf '\n'
 IFS= read -r -s -p 'Confirm RDP password: ' again </dev/tty
 printf '\n'
@@ -89,6 +98,7 @@ mkdir -m 755 "$base"
 chown root:wheel "$base"
 printf 'local.ultrardp.v1 %s %s\n' "$svc" "$uid" > "$base/receipt"
 chmod 600 "$base/receipt"
+install -o root -g wheel -m 755 configure.sh "$base/configure.sh"
 trap 'rc=$?; if ((rc)); then echo "Installation incomplete. Review the error and run sudo ./uninstall.sh before retrying." >&2; fi' EXIT
 if [[ ! -d "$helpers" ]]; then mkdir -m 755 "$helpers"; touch "$base/created-helper-dir"; fi
 safe_dir "$helpers"
@@ -127,7 +137,7 @@ unset pass
 chmod -N "$base/broker/rdp.secret"
 chmod 600 "$base/broker/rdp.secret"
 chown "$account":daemon "$base/broker/rdp.secret" "$base/broker"
-printf '%s\n' "$user" "$ip" "$port" > "$base/server.conf"
+printf '%s\n' "$user" "$ip" "$port" "$resolution" > "$base/server.conf"
 chown root:wheel "$base/server.conf"
 chmod 644 "$base/server.conf"
 [[ $(stat -f %u:%g:%Lp "$base/server.conf") == 0:0:644 &&
@@ -179,6 +189,6 @@ EOF
     [[ $(stat -f %u:%g:%Lp "$file") == 0:0:644 ]] || die "Incorrect job mode: $file"
 done
 rm "$base/job.tmp"
-echo "Installed for $user on $ip:$port. Startup jobs will load at the next restart."
+echo "Installed for $user on $ip:$port with resolution $resolution. Startup jobs will load at the next restart."
 echo 'Enable the Karabiner driver, Screen Recording and Accessibility for UltraRDP before restarting.'
 echo 'Keep a separate way to reach the Mac during your first login test.'
