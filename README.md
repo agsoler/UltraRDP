@@ -2,7 +2,7 @@
 
 **One Windows Remote Desktop window from Mac login to desktop.** A personal fork of [macrdp](https://github.com/clintcan/macrdp) for a headless Apple silicon Mac on a trusted LAN.
 
-[Download the release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.3) · [Deployment and removal](https://github.com/agsoler/UltraRDP/blob/ultrardp/packaging/ultrardp/DEPLOY.md) · [Original macrdp documentation](https://github.com/agsoler/UltraRDP/blob/ultrardp/README.macrdp.md)
+[Download the release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.3) · [Deployment and removal](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.3/packaging/ultrardp/DEPLOY.md) · [Original macrdp documentation](https://github.com/agsoler/UltraRDP/blob/ultrardp/README.macrdp.md)
 
 > **Shared as-is, without warranty or public support.** You're welcome to use, modify and redistribute it under the licences below. I built it for my own machine. Your mileage may vary. There is no update schedule, compatibility promise or commitment to review issues or patches.
 
@@ -18,17 +18,19 @@ A dedicated, unprivileged process owns the TLS/NLA connection and H.264 stream. 
 | Identity | One local Mac account. A separate RDP password protects the connection. |
 | At login | Display, pointer and keyboard. Audio and clipboard sharing start after sign-in. |
 | Desktop audio | Play Mac system sound on Windows. Microphone forwarding is disabled. |
-| Clipboard | Copy Unicode text, files and folders in either direction. Windows-to-Mac files require a [private staging directory](packaging/ultrardp/DEPLOY.md#file-copy-and-paste). Copying a file or folder in Windows starts the transfer immediately, even if you never paste. Image files work as files. Raw clipboard images, rich text and drive redirection are disabled. |
+| Clipboard | Copy Unicode text, files and folders in either direction. Windows-to-Mac files require a [private staging directory](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.3/packaging/ultrardp/DEPLOY.md#file-copy-and-paste). Copying a file or folder in Windows starts the transfer immediately, even if you never paste. Image files work as files. Raw clipboard images, rich text and drive redirection are disabled. |
 
-The prototype completed a headless restart, login and desktop handoff on a Mac Studio with macOS 27.2 and Windows Remote Desktop. The public build moves the account, IP and port into an installer-created file. The app and helper are ad hoc signed. The driver is the original vendor package. **This installs privileged software.** Keep independent recovery access. FileVault preboot unlock is outside the scope of this server.
+**Tested on one headless Mac Studio running macOS 27.2.** UltraRDP 0.3.3 kept the same Windows Remote Desktop window open from the first login after a reboot through to the desktop. We also unlocked the Mac in that session and from a new connection to the locked desktop. See the [test procedure and known limitation](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.3/packaging/ultrardp/DEPLOY.md#check-lock-and-unlock).
 
-**Static desktops.** UltraRDP can reset the H.264 display once if Windows reports no rendering activity. It keeps the session connected. If the picture remains blank, close the client window and reconnect.
+**This installs privileged software.** The installer writes your account, IP and port to a local configuration file. The app and helper are ad hoc signed. The driver is the original vendor package. Keep independent recovery access. FileVault preboot unlock is outside the scope of this server.
+
+**Static desktops.** The installer disables automatic H.264 recovery because a static picture can look like a stalled display. If recovery is enabled in a custom installation, 0.3.3 allows one graphics reset and keeps the session connected. If the picture stays blank, close the client window and reconnect.
 
 ## Change settings
 
-**Upgrading an existing profile?** The Windows settings in older releases disable both new features. Set `audiomode:i:0` and `redirectclipboard:i:1` in your `.rdp` file and reconnect. The new template includes these settings. [Configure and test sound and clipboard sharing](https://github.com/agsoler/UltraRDP/blob/ultrardp/packaging/ultrardp/DEPLOY.md#sound-and-clipboard).
+**Upgrading an existing profile?** The Windows settings in older releases disable both new features. Set `audiomode:i:0` and `redirectclipboard:i:1` in your `.rdp` file and reconnect. The new template includes these settings. [Configure and test sound and clipboard sharing](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.3/packaging/ultrardp/DEPLOY.md#sound-and-clipboard).
 
-Edit `desktopwidth` and `desktopheight` in the Windows `.rdp` file and reconnect. The size stays constant from login through the desktop. To change the separate RDP password on the Mac, run `sudo "/Library/Application Support/UltraRDP/configure.sh" password` and restart the broker from SSH or a local console. See [password and display instructions](https://github.com/agsoler/UltraRDP/blob/ultrardp/packaging/ultrardp/DEPLOY.md#change-the-rdp-password).
+Edit `desktopwidth` and `desktopheight` in the Windows `.rdp` file and reconnect. The size stays constant from login through the desktop. To change the separate RDP password on the Mac, run `sudo "/Library/Application Support/UltraRDP/configure.sh" password` and restart the broker from SSH or a local console. See [password and display instructions](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.3/packaging/ultrardp/DEPLOY.md#change-the-rdp-password).
 
 ## Build from source
 
@@ -39,7 +41,7 @@ export MACOSX_DEPLOYMENT_TARGET=15.0
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 export CARGO_PROFILE_RELEASE_DEBUG=0
 export RUSTFLAGS="--remap-path-prefix=$HOME=/build/home --remap-path-prefix=$PWD=/build/src"
-cargo test --locked --bin macrdp -- continuous:: login_window:: worker_damage clipboard:: audio:: file_promise
+cargo test --locked --bin macrdp -- continuous:: login_window:: worker_damage clipboard:: audio:: file_promise h264::tests::
 cargo build --locked --release --bin macrdp
 bash packaging/macrdp-vhid/build.sh
 bash packaging/ultrardp/package.sh

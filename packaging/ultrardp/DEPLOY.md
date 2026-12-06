@@ -7,10 +7,10 @@ This is an unsupported personal build for one Apple silicon Mac, one local user 
 Keep SSH or a local console available. Download the [0.3.3 zip and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.3) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
 
 ```sh
-grep '  UltraRDP-0.3.3-arm64.zip$' SHA256SUMS | shasum -a 256 -c -
-ditto -x -k UltraRDP-0.3.3-arm64.zip .
-cd UltraRDP-0.3.3-arm64
-./upgrade.sh --check
+grep '  UltraRDP-0.3.3-arm64.zip$' SHA256SUMS | shasum -a 256 -c - &&
+ditto -x -k UltraRDP-0.3.3-arm64.zip . &&
+cd UltraRDP-0.3.3-arm64 &&
+./upgrade.sh --check &&
 sudo ./upgrade.sh
 ```
 
@@ -62,7 +62,7 @@ id -un
 sudo ./install.sh "$(id -un)" 10.42.7.20 3393 auto
 ```
 
-Enter your Mac administrator password at sudo, then set a separate, unique RDP password of at least 12 characters. The server stores it as plaintext in a mode 0600 file inside the service account's mode 0700 folder. Protect backups accordingly. The script refuses an existing installation. It does not enable automatic login or add firewall exceptions.
+Enter your Mac administrator password at sudo, then set a separate, unique RDP password of 12 to 4095 UTF-8 bytes on one line. The server stores it as plaintext in a mode 0600 file inside the service account's mode 0700 folder. Protect backups accordingly. The script refuses an existing installation. It does not enable automatic login or add firewall exceptions.
 
 In **System Settings → Privacy & Security**, add `/Applications/UltraRDP.app` with **+** and **Command+Shift+G** in both **Screen & System Audio Recording** and **Device Control and Data Access** (called **Accessibility** on some versions). Enable both switches. Allow local network and incoming connections if macOS asks and you trust the network.
 
@@ -80,6 +80,13 @@ sudo openssl x509 -in '/Library/Application Support/UltraRDP/broker/cert.pem' -n
 2. Open the profile. Compare the certificate thumbprint with the matching algorithm above before trusting it. Use your **RDP password** for Windows authentication.
 3. At the Mac login window, use your **Mac password**. The original login display is scaled to fit the requested size. A short pause is expected while the desktop takes over. The window should stay open.
 4. Check pointing, dragging, typing, keyboard layout and reconnecting. The login handler maps Unicode events using a US layout. Check punctuation if using another layout. The desktop uses a matching display or creates a virtual one. There is no dynamic resolution switching.
+
+### Check lock and unlock
+
+1. With the desktop open in Remote Desktop, choose **Apple menu → Lock Screen**. Wait for the password field, click it and unlock with the Mac password. Confirm that the same window returns to the desktop.
+2. Lock the Mac again. Close the Windows RDP window while the Mac remains locked. Reconnect with the RDP password, then unlock macOS with the Mac password. Check typing and pointer control. Clipboard and sound should resume after unlock.
+
+Both checks passed on 0.3.3 after a headless restart. In an earlier session, macOS rejected the password on reconnect. We could not reproduce that failure after the restart. If input looks wrong, click the password field, type three harmless letters, check for three dots and erase them. Check Caps Lock, the keyboard layout and the number row before retrying. Stop after a rejection and use your recovery access to avoid an account lockout. Never type your password into a visible text field for diagnosis.
 
 ## Sound and clipboard
 
@@ -118,7 +125,7 @@ Allow removable volume access for UltraRDP if prompted. An absent or unsafe stag
 - **Explorer to Finder** — Select a file or the folder itself and press Ctrl+C in Explorer. Windows Remote Desktop sends relative paths over its clipboard channel. Leave drive redirection off. UltraRDP starts downloading the selection into the private directory immediately, even if you never paste. Finder receives the file URLs only after every file has arrived. For a large selection, allow time for the transfer before choosing Edit → Paste Item in the destination folder. Check the pasted files before deleting your originals. Some Windows shell extensions intercept archive copies.
 - **Finder to Explorer** — Select a file in Finder and choose Edit → Copy. Open the destination in Windows Explorer and press Ctrl+V. A new copy replaces the previous offer. Do not change the clipboard while a transfer is running.
 
-**Verify a folder transfer.** Copy a small folder containing a file and a nested folder with a different file. In an empty Finder window choose Edit → Paste Item. Check that the outer folder and its subfolder are present. Open both files and compare them with the originals. Leave the desktop idle for at least a minute. A static display can trigger one graphics reset. UltraRDP keeps the connection open during recovery.
+**Verify a folder transfer.** Copy a small folder containing a file and a nested folder with a different file. In an empty Finder window choose Edit → Paste Item. Check that the outer folder and its subfolder are present. Open both files and compare them with the originals. For a byte-for-byte check, compare `Get-FileHash` in Windows PowerShell with `shasum -a 256` on the Mac for each file. Leave the desktop idle for at least a minute and check that the connection stays open.
 
 Keep enough space free for the selection on the staging volume. Changing the clipboard or disconnecting cancels pending transfers and removes the temporary files. An interrupted transfer does not publish a partial selection. If you used 0.3.1, check your earlier copies against the originals. They can contain zeros even when their file sizes look correct. The current Windows-to-Mac implementation accepts up to 128 items including directories, 32 path components, 8 GiB per file and 16 GiB total. Files need a known length. Both directions use relative names of up to 259 UTF-16 units.
 
