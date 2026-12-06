@@ -1,5 +1,5 @@
 #!/bin/bash
-# Upgrade the application and install the configuration tool. Launchd and the running processes stay untouched.
+# Replace the application. Only 0.1.0 needs the configuration tool installed.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 unset CDPATH
@@ -30,13 +30,13 @@ idle() {
 }
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die 'Run on Apple silicon using a native terminal.'
 cd -P "$(dirname "$0")"
-check_app UltraRDP.app 0.2.0
+check_app UltraRDP.app 0.3.0
 [[ -f macrdp-vhid && ! -L macrdp-vhid && -x macrdp-vhid ]] || die 'Missing or linked helper.'
 codesign --verify --strict macrdp-vhid
 [[ -f configure.sh && ! -L configure.sh ]] || die 'Missing or linked configuration tool.'
 /bin/bash -n configure.sh
 if [[ $# == 1 && "$1" == --check ]]; then
-    echo 'UltraRDP 0.2.0 payload verified. No changes made.'
+    echo 'UltraRDP 0.3.0 payload verified. No changes made.'
     exit 0
 fi
 [[ $EUID == 0 && $# == 0 ]] || die 'Usage: sudo ./upgrade.sh  or  ./upgrade.sh --check'
@@ -64,8 +64,18 @@ port=$(sed -n '3p' "$base/server.conf")
 [[ -d "$base/broker" && ! -L "$base/broker" && $(stat -f %u:%Lp "$base/broker") == "$svc:700" &&
    -d "$base/desktop" && ! -L "$base/desktop" && $(stat -f %u "$base/desktop") == "$uid" ]] ||
     die 'Unexpected runtime directory ownership.'
-check_app "$dest" 0.1.0
-[[ ! -e "$base/configure.sh" && ! -L "$base/configure.sh" ]] || die 'Unexpected existing configuration tool.'
+previous=$(plutil -extract CFBundleShortVersionString raw "$dest/Contents/Info.plist")
+case "$previous" in
+    0.1.0)
+        [[ ! -e "$base/configure.sh" && ! -L "$base/configure.sh" ]] || die 'Unexpected existing configuration tool.'
+        ;;
+    0.2.0)
+        [[ -f "$base/configure.sh" ]] || die 'Missing installed configuration tool.'
+        protected "$base/configure.sh" 755
+        ;;
+    *) die 'Upgrade requires an existing UltraRDP 0.1.0 or 0.2.0 installation.' ;;
+esac
+check_app "$dest" "$previous"
 protected "$helper" 755
 [[ -f "$helper" && $(shasum -a 256 "$helper" | awk '{print $1}') == "$(cat "$base/helper.sha256")" ]] ||
     die 'Installed helper does not match its receipt.'
@@ -74,7 +84,7 @@ idle
 
 # The staging directory is a lock under a verified root-owned directory.
 # Keep the original there until the new app passes verification in /Applications.
-stage="$base/.upgrade-0.2.0"
+stage="$base/.upgrade-0.3.0"
 mkdir -m 700 "$stage" || die 'Check for an interrupted upgrade before retrying.'
 new="$stage/UltraRDP.app"
 old="$stage/previous.app"
@@ -104,18 +114,23 @@ for file in Info.plist _CodeSignature/CodeResources MacOS/UltraRDP; do
     if [[ $file == MacOS/UltraRDP ]]; then mode=755; fi
     install -o root -g wheel -m "$mode" "UltraRDP.app/Contents/$file" "$new/Contents/$file"
 done
-check_app "$new" 0.2.0
-install -o root -g wheel -m 755 configure.sh "$stage/configure.sh"
-/bin/bash -n "$stage/configure.sh"
+check_app "$new" 0.3.0
+if [[ $previous == 0.1.0 ]]; then
+    install -o root -g wheel -m 755 configure.sh "$stage/configure.sh"
+    /bin/bash -n "$stage/configure.sh"
+fi
 new_id=$(stat -f %d:%i "$new")
 idle
 mv -hn "$dest" "$old"
 [[ -d "$old" && ! -e "$dest" && ! -L "$dest" ]] || die 'Unable to move the old application.'
 mv -hn "$new" "$dest"
 [[ ! -L "$dest" && $(stat -f %d:%i "$dest") == "$new_id" ]] || die 'Application swap failed.'
-check_app "$dest" 0.2.0
-mv -hn "$stage/configure.sh" "$base/configure.sh"
-[[ ! -e "$stage/configure.sh" ]] || die 'Could not install the configuration tool.'
+check_app "$dest" 0.3.0
+if [[ $previous == 0.1.0 ]]; then
+    mv -hn "$stage/configure.sh" "$base/configure.sh"
+    [[ ! -e "$stage/configure.sh" ]] || die 'Could not install the configuration tool.'
+fi
 committed=1
-echo 'UltraRDP 0.2.0 is on disk. Existing settings, credentials, driver and jobs are unchanged.'
+echo 'UltraRDP 0.3.0 is on disk. Existing settings, credentials, driver and jobs are unchanged.'
 echo 'Verify Screen Recording and Accessibility for /Applications/UltraRDP.app. Restart the Mac when ready.'
+echo 'For sound and clipboard, edit the Windows profile as described in DEPLOY.md and reconnect.'

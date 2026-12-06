@@ -138,6 +138,7 @@ pub async fn run(
     create_display: bool,
     mut stream: UnixStream,
     res: Resolution,
+    extra: Option<super::redirect::Endpoint<'_>>,
 ) -> Result<()> {
     // No input is valid until the broker has a picture. Cancel setup on EOF
     // and never replay early keys into a future session.
@@ -166,10 +167,18 @@ pub async fn run(
             ready.context("capture or virtual input startup timed out")??,
     };
     let (read, write) = stream.into_split();
+    let redirects = async {
+        if let Some(endpoint) = extra {
+            ensure!(!login, "desktop channels are unavailable at login");
+            endpoint.serve(_screen.id).await?;
+        }
+        Ok(())
+    };
     // Neither a stalled frame write nor an idle display can block input or
     // delay session teardown. A cancelled operation closes the whole stream.
     tokio::select! {
         result = input(read, controls) => result,
         result = video(res, write, updates) => result,
+        _ = super::redirect::optional(redirects) => unreachable!(),
     }
 }

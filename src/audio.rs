@@ -307,7 +307,7 @@ impl RdpsndServerHandler for MacRdpsndBackend {
 /// every other thread; the audio pipeline then never starves long enough
 /// for the vendor-server lag tracker to declare a writer stall.
 #[cfg(target_os = "macos")]
-fn boost_audio_qos() {
+pub(crate) fn boost_audio_qos() {
     use std::os::raw::{c_int, c_uint};
     const QOS_CLASS_USER_INTERACTIVE: c_uint = 0x21;
     unsafe extern "C" {
@@ -366,6 +366,28 @@ async fn audio_filter(
         .build())
 }
 
+/// The continuous server's signed-in worker owns the SCStream. Its broker
+/// negotiates only PCM, so there is no encoder or unbounded event fallback.
+#[cfg(target_os = "macos")]
+pub(crate) async fn capture_desktop_pcm(
+    display: u32,
+    output: mpsc::Sender<AudioWave>,
+    generation: Arc<AtomicU64>,
+) -> anyhow::Result<()> {
+    capture_loop(
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Some(output))),
+        generation,
+        1,
+        None,
+        false,
+        false,
+        0,
+        Some(display),
+    )
+    .await
+}
+
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 async fn capture_loop(
@@ -385,6 +407,7 @@ async fn capture_loop(
     use screencapturekit::prelude::{SCStreamConfiguration, SCStreamOutputType};
 
     crate::AUDIO_STREAM_BUILDS.fetch_add(1, Ordering::Relaxed);
+    let mut bound_id = target_display_id.map(crate::virtual_display::current_id);
     let mut filter = audio_filter(target_display_id).await?;
 
     let config = SCStreamConfiguration::new()
@@ -501,6 +524,13 @@ async fn capture_loop(
             break 'reconnect;
         }
 
+        // A headless panel can be re-registered while the stream is down.
+        let current = target_display_id.map(crate::virtual_display::current_id);
+        if current != bound_id {
+            filter = audio_filter(target_display_id).await?;
+            bound_id = current;
+        }
+
         // (Re)build the audio SCStream. On a start_capture error, back off and
         // retry rather than ending the loop — a transient failure mid-session
         // must not silence the rest of the connection.
@@ -564,7 +594,22 @@ async fn capture_loop(
                 );
                 continue 'reconnect;
             }
-            let Some(sample) = stream.next().await else {
+            // A disconnected or re-registered display may emit no more
+            // samples. Recheck cancellation and display identity even then.
+            if target_display_id.map(crate::virtual_display::current_id) != bound_id {
+                let _ = stream.stop_capture();
+                continue 'reconnect;
+            }
+            let sample = match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                stream.next(),
+            )
+            .await
+            {
+                Ok(sample) => sample,
+                Err(_) => continue,
+            };
+            let Some(sample) = sample else {
                 // SCK stopped delivering. Stop, back off, and rebuild rather
                 // than ending the loop (which would silence audio for the rest
                 // of the session).

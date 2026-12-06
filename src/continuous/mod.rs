@@ -1,9 +1,12 @@
 //! A single RDP endpoint across macOS login. Only the unprivileged broker
 //! accepts TCP. A worker exports pixels and consumes bounded input locally.
 //! Neither the login agent nor the desktop agent knows the RDP credential.
+mod clip;
 mod display;
 mod input;
+mod redirect;
 mod resolution;
+mod sound;
 mod wire;
 mod worker;
 
@@ -157,6 +160,7 @@ async fn follow_console(
     mut active: watch::Receiver<Option<Session>>,
     pictures: Feed,
     route: Route,
+    channels: redirect::Channels,
     first_frame_limit: Duration,
 ) -> Result<()> {
     let mut epoch = 0;
@@ -178,6 +182,7 @@ async fn follow_console(
                 continue;
             }
         };
+        let desktop = (who == user).then(|| channels.session());
         if console() != Some(who) || *active.borrow() != Some(session) {
             continue;
         }
@@ -187,6 +192,9 @@ async fn follow_console(
         let mut changed = pictures.subscribe();
         let control = async {
             w.write_all(&session.size.header()).await?;
+            if let Some(d) = &desktop {
+                w.write_all(&d.ticket).await?;
+            }
             tokio::time::timeout(
                 first_frame_limit,
                 changed.wait_for(|f| f.as_ref().is_some_and(|f| f.epoch == epoch)),
@@ -194,13 +202,25 @@ async fn follow_console(
             .await
             .context("console produced no first frame")??;
             let mut input = route.activate();
-            while let Some(event) = input.recv().await {
-                if console() != Some(who) {
-                    break;
+            let controls = async {
+                while let Some(event) = input.recv().await {
+                    if console() != Some(who) {
+                        break;
+                    }
+                    w.write_all(&event).await?;
                 }
-                w.write_all(&event).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let extras = async {
+                if let Some(d) = desktop {
+                    d.connect(&base, user).await?;
+                }
+                Ok(())
+            };
+            tokio::select! {
+                result = controls => result,
+                _ = redirect::optional(extras) => unreachable!(),
             }
-            Ok::<_, anyhow::Error>(())
         };
         let switch = async {
             while console() == Some(who) {
@@ -247,6 +267,7 @@ async fn serve(base: &Path, user: u32) -> Result<()> {
     let shared = crate::capture::SharedDesktopSize::new(initial.width, initial.height);
     let gfx = display::new_gfx(shared.clone(), rtt.clone());
     let activity = display::Activity::new(active);
+    let channels = redirect::Channels::default();
     let display = display::make(frames, gfx.clone(), activity.clone(), shared, fixed);
     let client_limit = fixed.is_none().then_some(ironrdp_server::DesktopSize {
         width: Resolution::MAX_EDGE,
@@ -257,6 +278,7 @@ async fn serve(base: &Path, user: u32) -> Result<()> {
     let hooks = crate::conn_hooks::ConnectionHooks::new(vec![
         Box::new(Lan(address)),
         guard,
+        Box::new(channels.audio.clone()),
         Box::new(activity),
     ]);
     let mut server = RdpServer::builder()
@@ -264,6 +286,8 @@ async fn serve(base: &Path, user: u32) -> Result<()> {
         .with_hybrid(tls.acceptor, tls.spki_der)
         .with_input_handler(route.clone())
         .with_display_handler(display)
+        .with_sound_factory(Some(Box::new(channels.audio.clone())))
+        .with_cliprdr_factory(Some(Box::new(channels.clip.clone())))
         .with_honor_client_desktop_size(client_limit)
         .with_gfx_factory(Some(Box::new(gfx)))
         .with_bitmap_codecs(crate::bitmap_codecs())
@@ -280,7 +304,7 @@ async fn serve(base: &Path, user: u32) -> Result<()> {
     tracing::info!(port, "starting UltraRDP on the configured LAN");
     tokio::select! {
         result=server.run()=>Ok(result?),
-        result=follow_console(base.to_owned(),user,connected,pictures,route,Duration::from_secs(20))=>result,
+        result=follow_console(base.to_owned(),user,connected,pictures,route,channels,Duration::from_secs(20))=>result,
         _=crate::shutdown_signal()=>Ok(())
     }
 }
@@ -312,7 +336,21 @@ async fn agent(base: &Path, login: bool, create_display: bool, broker: u32, me: 
         if console() != Some(me) {
             continue;
         }
-        if let Err(e) = worker::run(login, create_display, stream, size).await {
+        let extra = if login {
+            None
+        } else {
+            let Ok(Ok(ticket)) =
+                tokio::time::timeout(Duration::from_secs(2), redirect::ticket(&mut stream)).await
+            else {
+                continue;
+            };
+            Some(redirect::Endpoint {
+                listener: &listener,
+                broker,
+                ticket,
+            })
+        };
+        if let Err(e) = worker::run(login, create_display, stream, size, extra).await {
             tracing::warn!(error=%e,"console worker stopped");
             sleep(Duration::from_millis(500)).await;
         }
@@ -385,6 +423,7 @@ mod tests {
             connected,
             pictures,
             route.clone(),
+            redirect::Channels::default(),
             Duration::from_millis(500),
         ));
         let result = timeout(Duration::from_secs(5), async {
@@ -397,6 +436,7 @@ mod tests {
             // its lease without seeing input or losing the Windows session.
             let (mut silent, _) = listener.accept().await.unwrap();
             assert_eq!(Resolution::read(&mut silent).await.unwrap(), session.size);
+            redirect::ticket(&mut silent).await.unwrap();
             route.send(Some([42; 16]));
             let mut held = [0; 16];
             assert_eq!(silent.read(&mut held).await.unwrap(), 0);
@@ -405,6 +445,7 @@ mod tests {
             for epoch in [2, 3] {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 assert_eq!(Resolution::read(&mut sock).await.unwrap(), session.size);
+                let ticket = redirect::ticket(&mut sock).await.unwrap();
                 let frame = [epoch as u8; 4];
                 wire::send_frame(&mut sock, session.size, 0, 0, 1, 1, 4, &frame)
                     .await
@@ -417,6 +458,8 @@ mod tests {
                 while route.0.lock().unwrap().is_none() {
                     tokio::task::yield_now().await;
                 }
+                let (mut extra, _) = listener.accept().await.unwrap();
+                assert_eq!(redirect::ticket(&mut extra).await.unwrap(), ticket);
                 route.send(Some([epoch as u8; 16]));
                 let mut packet = [0; 16];
                 sock.read_exact(&mut packet).await.unwrap();
