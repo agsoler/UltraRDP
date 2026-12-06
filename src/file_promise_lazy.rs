@@ -74,7 +74,12 @@ use crate::runloop_thread;
 struct PresenterState {
     url: Retained<NSURL>,
     queue: Retained<NSOperationQueue>,
-    fetch: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+    dst: PathBuf,
+    index: i32,
+    size: u64,
+    router: DownloadRouter,
+    sender: EventSender,
+    rt: Handle,
     /// Set to true after the first successful download so a second
     /// coordinated read doesn't refetch.
     downloaded: Mutex<bool>,
@@ -124,9 +129,7 @@ declare_class!(
     unsafe impl LazyPresenter {
         #[method_id(init)]
         fn init(this: Allocated<Self>) -> Option<Retained<Self>> {
-            let this = this.set_ivars(LazyPresenterIvars {
-                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            });
+            let this = this.set_ivars(LazyPresenterIvars { id: 0 });
             unsafe { msg_send_id![super(this), init] }
         }
     }
@@ -182,13 +185,36 @@ declare_class!(
             // "Preparing to paste" progress UI).
             let mut done = state.downloaded.lock().unwrap();
             if !*done {
-                match (state.fetch)() {
+                debug!(id, path = ?state.dst, "lazy presenter: downloading on read");
+                let res = state.rt.block_on(crate::file_promise::fetch_one_file(
+                    state.index,
+                    Some(state.size),
+                    &state.dst,
+                    &state.router,
+                    &state.sender,
+                    crate::file_promise::LAZY_PARALLEL_CHUNKS,
+                    crate::file_promise::LAZY_CHUNK_SIZE,
+                ));
+                match res {
                     Ok(()) => {
                         *done = true;
-                        info!(id, "lazy paste: bytes written");
+                        info!(id, path = ?state.dst, "lazy paste: bytes written");
                     }
                     Err(e) => {
-                        warn!(id, error = %e, "lazy paste: download failed");
+                        warn!(id, error = %e, "lazy paste: download failed; removing temp file");
+                        // Delete the pre-sized empty file so Finder's
+                        // in-progress copy fails loudly (with a "file
+                        // doesn't exist" error) rather than silently
+                        // producing a zero-padded ghost with the right
+                        // name and size. The reader callback will still
+                        // fire below so Finder can finish its
+                        // coordination cycle.
+                        if let Err(rm_err) = std::fs::remove_file(&state.dst) {
+                            debug!(
+                                id, path = ?state.dst, error = %rm_err,
+                                "lazy paste: cleanup remove_file failed (already gone?)"
+                            );
+                        }
                         // Drop from registry so a re-coordinated read
                         // doesn't try to re-fetch into the now-missing
                         // file (it'd hit the "Entry gone" path and
@@ -209,52 +235,6 @@ unsafe impl NSObjectProtocol for LazyPresenter {}
 
 struct LazyPresenterIvars {
     id: u64,
-}
-
-fn prepare_presenter(
-    url: Retained<NSURL>,
-    fetch: impl Fn() -> Result<(), String> + Send + Sync + 'static,
-) -> (u64, SendRetained<LazyPresenter>) {
-    let presenter: Retained<LazyPresenter> = unsafe { msg_send_id![LazyPresenter::class(), new] };
-    let id = presenter.ivars().id;
-    let state = PresenterState {
-        url,
-        queue: unsafe { NSOperationQueue::new() },
-        fetch: Box::new(fetch),
-        downloaded: Mutex::new(false),
-    };
-    registry().lock().unwrap().insert(id, Arc::new(state));
-    (id, SendRetained(presenter))
-}
-
-/// A scoped presenter for a private, already-open file. Construct and drop
-/// on the CFRunLoop thread. The callback owns download and failure cleanup.
-pub(crate) struct ScopedPresenter(u64, SendRetained<LazyPresenter>);
-
-impl ScopedPresenter {
-    pub(crate) fn new(
-        path: &str,
-        fetch: impl Fn() -> Result<(), String> + Send + Sync + 'static,
-    ) -> Self {
-        let url = unsafe { NSURL::fileURLWithPath(&NSString::from_str(path)) };
-        let (id, presenter) = prepare_presenter(url, fetch);
-        unsafe {
-            let proto: &ProtocolObject<dyn NSFilePresenter> =
-                ProtocolObject::from_ref(&*presenter.0);
-            NSFileCoordinator::addFilePresenter(proto);
-        }
-        Self(id, presenter)
-    }
-}
-
-impl Drop for ScopedPresenter {
-    fn drop(&mut self) {
-        unsafe {
-            let proto: &ProtocolObject<dyn NSFilePresenter> = ProtocolObject::from_ref(&*self.1 .0);
-            NSFileCoordinator::removeFilePresenter(proto);
-        }
-        registry().lock().unwrap().remove(&self.0);
-    }
 }
 
 /// Entry point analogous to `crate::file_promise::spawn_remote_paste`.
@@ -385,29 +365,34 @@ pub fn spawn_lazy_paste(
 
         let path_ns = NSString::from_str(dst.to_str().unwrap());
         let url = unsafe { NSURL::fileURLWithPath(&path_ns) };
-        let (router, sender, rt) = (router.clone(), sender.clone(), rt_handle.clone());
-        let (id, presenter) = prepare_presenter(url.clone(), move || {
-            debug!(path = ?dst, "lazy presenter: downloading on read");
-            let result = rt.block_on(crate::file_promise::fetch_one_file(
-                e.index,
-                Some(size),
-                &dst,
-                &router,
-                &sender,
-                crate::file_promise::LAZY_PARALLEL_CHUNKS,
-                crate::file_promise::LAZY_CHUNK_SIZE,
-            ));
-            if result.is_err() {
-                // Fail the coordinated read instead of handing Finder a sparse file.
-                let _ = std::fs::remove_file(&dst);
-            }
-            result
-        });
+        let queue = unsafe { NSOperationQueue::new() };
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let state = PresenterState {
+            url: url.clone(),
+            queue: queue.clone(),
+            dst: dst.clone(),
+            index: e.index,
+            size,
+            router: router.clone(),
+            sender: sender.clone(),
+            rt: rt_handle.clone(),
+            downloaded: Mutex::new(false),
+        };
+        registry().lock().unwrap().insert(id, Arc::new(state));
+
+        let presenter: Retained<LazyPresenter> =
+            unsafe { msg_send_id![LazyPresenter::class(), new] };
+        unsafe {
+            let ivars_ptr =
+                (*presenter).ivars() as *const LazyPresenterIvars as *mut LazyPresenterIvars;
+            (*ivars_ptr).id = id;
+        }
 
         if is_top_level {
             top_level_urls.push(SendRetained(url));
         }
-        to_register.push((id, presenter));
+        to_register.push((id, SendRetained(presenter)));
     }
 
     let presenter_count = to_register.len();

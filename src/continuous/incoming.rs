@@ -1,8 +1,8 @@
-//! Windows → Finder. Stage only sparse placeholders, then fetch from the
-//! presenter's operation queue, never on the desktop transport or input task.
+//! Windows → Finder. Finder can clone files without coordinating a read.
+//! Publish only complete batches. Run downloads off both the reply and AppKit loops.
 use super::files::{transfer_root, Message};
 use crate::file_promise::{self, DownloadRouter, SelfChangeCount, LAZY_CHUNK_SIZE};
-use crate::file_promise_lazy::{clear_pasteboard_if_stale, ScopedPresenter};
+use crate::file_promise_lazy::clear_pasteboard_if_stale;
 use anyhow::{ensure, Context, Result};
 use ironrdp_cliprdr::pdu::{
     ClipboardFileAttributes, FileContentsFlags, FileContentsRequest, FileContentsResponse,
@@ -105,7 +105,7 @@ fn plan(files: Vec<FileDescriptor>) -> Result<Vec<Entry>> {
 }
 
 // Every operation below acts on a single leaf via a pinned directory.
-// Never reopen a placeholder by name after exposing it to Finder.
+// Keep cleanup relative to the same pinned directory.
 struct Leaf {
     parent: Arc<File>,
     name: CString,
@@ -127,12 +127,10 @@ impl Leaf {
 
 #[derive(Default)]
 struct Batch {
-    presenters: Vec<ScopedPresenter>,
     created: Vec<Arc<Leaf>>,
 }
 impl Drop for Batch {
     fn drop(&mut self) {
-        self.presenters.clear();
         for leaf in self.created.iter().rev() {
             leaf.remove();
         }
@@ -174,7 +172,7 @@ struct Transfer {
     router: DownloadRouter,
     tx: mpsc::Sender<Message>,
     live: AtomicBool,
-    // Bound aggregate traffic even when Finder reads many files in parallel.
+    // Allow cancellation to stop queued requests as well as outstanding replies.
     in_flight: Semaphore,
 }
 impl Transfer {
@@ -230,17 +228,13 @@ impl Transfer {
     }
 }
 
-fn stage(
+fn prepare(
+    root: PathBuf,
     entries: Vec<Entry>,
-    transfer: Arc<Transfer>,
-    rt: Handle,
-    count: &SelfChangeCount,
-) -> Result<Batch> {
-    let initial = {
-        let _guard = crate::clipboard::pasteboard_guard();
-        unsafe { crate::clipboard::pasteboard().changeCount() as i64 }
-    };
-    let root = transfer_root().context("private transfer directory unavailable")?;
+    transfer: &Transfer,
+    rt: &Handle,
+) -> Result<(Batch, Vec<PathBuf>)> {
+    ensure!(transfer.valid(), "copy superseded");
     let root_fd = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_DIRECTORY)
@@ -271,31 +265,15 @@ fn stage(
             urls.push(dst.clone());
         }
         if let Some(size) = size {
-            file.set_len(size)?;
-            let leaf = batch.created.last().unwrap().clone();
-            let (rt, t) = (rt.clone(), transfer.clone());
-            let promise =
-                ScopedPresenter::new(dst.to_str().context("invalid transfer path")?, move || {
-                    let result = rt.block_on(t.fetch(index, &file, size));
-                    if result.is_err() {
-                        leaf.remove();
-                    }
-                    result
-                });
-            batch.presenters.push(promise);
+            rt.block_on(transfer.fetch(index, &file, size))
+                .map_err(anyhow::Error::msg)?;
+            ensure!(file.metadata()?.len() == size, "incomplete file");
         } else {
             dirs.insert(path, Arc::new(file));
         }
     }
-    ensure!(
-        file_promise::publish_if_current(&urls, count, |now| {
-            now == initial
-                && transfer.valid()
-                && crate::virtual_display::screen_is_locked() == Some(false)
-        }),
-        "copy changed before publication"
-    );
-    Ok(batch)
+    ensure!(transfer.valid(), "copy superseded");
+    Ok((batch, urls))
 }
 
 struct Active {
@@ -345,14 +323,50 @@ impl Incoming {
                 if !transfer.valid() {
                     return;
                 }
+                // Snapshot after the previous clear. No pasteboard lock is held
+                // while waiting for the broker or writing the private files.
+                let initial = {
+                    let _guard = crate::clipboard::pasteboard_guard();
+                    unsafe { crate::clipboard::pasteboard().changeCount() as i64 }
+                };
                 let n = entries.len();
-                match stage(entries, transfer, rt, &count) {
-                    Ok(b) => {
-                        *batch.lock().unwrap() = Some(b);
-                        tracing::info!(items = n, "UltraRDP file promises ready");
-                    }
-                    Err(e) => tracing::warn!(error=%e,"UltraRDP could not stage file promises"),
-                }
+                let handle = rt.clone();
+                rt.spawn_blocking(move || {
+                    let prepared = transfer_root()
+                        .context("private transfer directory unavailable")
+                        .and_then(|root| prepare(root, entries, &transfer, &handle));
+                    let (staged, urls) = match prepared {
+                        Ok(b) => b,
+                        Err(e) => {
+                            if transfer.valid() {
+                                tracing::warn!(error=%e,"UltraRDP could not stage Windows files");
+                            }
+                            return;
+                        }
+                    };
+                    // Publication and clear share one serial queue. A cancelled
+                    // download can never revive a previous clipboard offer.
+                    crate::runloop_thread::submit(move || {
+                        autoreleasepool(|_| {
+                            if !transfer.valid() {
+                                return;
+                            }
+                            if file_promise::publish_if_current(&urls, &count, |now| {
+                                now == initial
+                                    && transfer.valid()
+                                    && crate::virtual_display::screen_is_locked() == Some(false)
+                            }) {
+                                *batch.lock().unwrap() = Some(staged);
+                                tracing::info!(
+                                    items = n,
+                                    "UltraRDP complete files ready for Finder"
+                                );
+                            } else if transfer.valid() {
+                                tracing::warn!("UltraRDP could not publish staged Windows files");
+                            }
+                        })
+                    });
+                });
             })
         });
     }
@@ -427,13 +441,81 @@ mod tests {
     }
 
     #[test]
-    fn reject_unknown_or_unreasonable_sizes_without_an_eager_fallback() {
+    fn reject_unknown_or_unreasonable_sizes() {
         assert!(plan(vec![]).is_err());
         assert!(plan(vec![FileDescriptor::new("missing")]).is_err());
         assert!(plan(vec![file("empty", 0)]).is_ok());
         assert!(plan(vec![file("big", MAX_FILE + 1)]).is_err());
         assert!(plan(vec![file("a", MAX_FILE), file("b", MAX_FILE), file("c", 1)]).is_err());
         assert!(plan(vec![file("n", 0); MAX_ENTRIES + 1]).is_err());
+    }
+
+    // A normal read must work immediately, with no NSFileCoordinator callback.
+    // Exercise short responses, binary data, nested files and partial-batch failure.
+    #[tokio::test]
+    async fn finder_can_copy_complete_bytes_or_gets_no_batch() {
+        use std::os::unix::fs::DirBuilderExt;
+        for fail in [false, true] {
+            let mut entropy = [0u8; 16];
+            getrandom::getrandom(&mut entropy).unwrap();
+            let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "ultrardp-test-{:032x}",
+                u128::from_ne_bytes(entropy)
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .unwrap();
+            let folder =
+                FileDescriptor::new("Folder").with_attributes(ClipboardFileAttributes::DIRECTORY);
+            let bytes: Vec<u8> = (0..LAZY_CHUNK_SIZE + 137)
+                .map(|i| i.wrapping_mul(17) as u8)
+                .collect();
+            let entries = plan(vec![
+                file("empty", 0),
+                folder,
+                file("test.jpg", bytes.len() as u64).with_relative_path("Folder"),
+            ])
+            .unwrap();
+            let (tx, mut rx) = mpsc::channel(2);
+            let router = DownloadRouter::default();
+            let transfer = Transfer {
+                id: 9,
+                router: router.clone(),
+                tx,
+                live: AtomicBool::new(true),
+                in_flight: Semaphore::new(1),
+            };
+            let dir = root.clone();
+            let rt = Handle::current();
+            let task = tokio::task::spawn_blocking(move || prepare(dir, entries, &transfer, &rt));
+            while let Some(Message::Request(r)) = rx.recv().await {
+                assert_eq!(r.index, 2);
+                let start = r.position as usize;
+                let end = start + r.requested_size.min(8191) as usize;
+                if fail && start > 0 {
+                    router.deliver(FileContentsResponse::new_error(r.stream_id));
+                } else {
+                    router.deliver(FileContentsResponse::new_data_response(
+                        r.stream_id,
+                        bytes[start..end].to_vec(),
+                    ));
+                }
+            }
+            let result = task.await.unwrap();
+            if fail {
+                assert!(result.is_err());
+            } else {
+                let (_batch, urls) = result.unwrap();
+                assert_eq!(urls.len(), 2);
+                assert!(std::fs::read(&urls[0]).unwrap().is_empty());
+                let copy = root.join("copy.jpg");
+                std::fs::copy(urls[1].join("test.jpg"), &copy).unwrap();
+                assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+                std::fs::remove_file(copy).unwrap();
+            }
+            std::fs::remove_dir(root).unwrap();
+        }
     }
 
     #[tokio::test]

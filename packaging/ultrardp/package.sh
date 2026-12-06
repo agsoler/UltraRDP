@@ -4,7 +4,7 @@ set -euo pipefail
 umask 022
 cd "$(dirname "$0")/../.."
 target=${CARGO_TARGET_DIR:-target}
-out="$target/UltraRDP-0.3.1-arm64"
+out="$target/UltraRDP-0.3.2-arm64"
 src=packaging/ultrardp
 app="$out/UltraRDP.app"
 bin="$app/Contents/MacOS/UltraRDP"
@@ -30,5 +30,5 @@ find "$out" -type d -exec chmod 755 {} +
 "$out/install.sh" --check
 "$out/upgrade.sh" --check
 "$bin" --version
-(cd "$target" && /usr/bin/zip -qrX UltraRDP-0.3.1-arm64.zip UltraRDP-0.3.1-arm64)
+(cd "$target" && /usr/bin/zip -qrX UltraRDP-0.3.2-arm64.zip UltraRDP-0.3.2-arm64)
 echo "Release archive in $target"

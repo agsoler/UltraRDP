@@ -2,7 +2,7 @@
 
 **One Windows Remote Desktop window from Mac login to desktop.** A personal fork of [macrdp](https://github.com/clintcan/macrdp) for a headless Apple silicon Mac on a trusted LAN.
 
-[Download the release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.1) · [Deployment and removal](https://github.com/agsoler/UltraRDP/blob/ultrardp/packaging/ultrardp/DEPLOY.md) · [Original macrdp documentation](https://github.com/agsoler/UltraRDP/blob/ultrardp/README.macrdp.md)
+[Download the release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.2) · [Deployment and removal](https://github.com/agsoler/UltraRDP/blob/ultrardp/packaging/ultrardp/DEPLOY.md) · [Original macrdp documentation](https://github.com/agsoler/UltraRDP/blob/ultrardp/README.macrdp.md)
 
 > **Shared as-is, without warranty or public support.** You're welcome to use, modify and redistribute it under the licences below. I built it for my own machine. Your mileage may vary. There is no update schedule, compatibility promise or commitment to review issues or patches.
 
@@ -18,7 +18,7 @@ A dedicated, unprivileged process owns the TLS/NLA connection and H.264 stream. 
 | Identity | One local Mac account. A separate RDP password protects the connection. |
 | At login | Display, pointer and keyboard. Audio and clipboard sharing start after sign-in. |
 | Desktop audio | Play Mac system sound on Windows. Microphone forwarding is disabled. |
-| Clipboard | Copy Unicode text and files in either direction. Windows-to-Mac files require a [private staging directory](packaging/ultrardp/DEPLOY.md#file-copy-and-paste). Images, rich text and drive redirection are disabled. |
+| Clipboard | Copy Unicode text and files in either direction. Windows-to-Mac files require a [private staging directory](packaging/ultrardp/DEPLOY.md#file-copy-and-paste). Copying a file in Windows starts the transfer immediately, even if you never paste. Image files work as files. Raw clipboard images, rich text and drive redirection are disabled. |
 
 The prototype completed a headless restart, login and desktop handoff on a Mac Studio with macOS 27.2 and Windows Remote Desktop. The public build moves the account, IP and port into an installer-created file. The app and helper are ad hoc signed. The driver is the original vendor package. **This installs privileged software.** Keep independent recovery access. FileVault preboot unlock is outside the scope of this server.
 
@@ -43,7 +43,7 @@ bash packaging/macrdp-vhid/build.sh
 bash packaging/ultrardp/package.sh
 ```
 
-The output is `target/UltraRDP-0.3.1-arm64.zip` with a default Cargo target directory. Packaging expects a fresh output folder. The independent [driver package](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/blob/a6c894ee08af4a4d3502ff73377cd22f0f058655/dist/Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg) is a separate release asset. The underlying executable still reports macrdp 0.15.0. Use the app bundle version to identify UltraRDP.
+The output is `target/UltraRDP-0.3.2-arm64.zip` with a default Cargo target directory. Packaging expects a fresh output folder. The independent [driver package](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/blob/a6c894ee08af4a4d3502ff73377cd22f0f058655/dist/Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg) is a separate release asset. The underlying executable still reports macrdp 0.15.0. Use the app bundle version to identify UltraRDP.
 
 ## Credit and licences
 

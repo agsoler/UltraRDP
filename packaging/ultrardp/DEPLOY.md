@@ -1,15 +1,15 @@
-# Deploy UltraRDP 0.3.1
+# Deploy UltraRDP 0.3.2
 
 This is an unsupported personal build for one Apple silicon Mac, one local user and a trusted /24 LAN. Use it at your own risk. The installer adds a privileged login worker and a virtual input driver service. **Anyone with the RDP password can control the unlocked Mac.** Disconnecting does not lock it. Lock the Mac before you leave. Never forward this port to the Internet.
 
-## Upgrade from 0.1.0, 0.2.0 or 0.3.0
+## Upgrade from 0.1.0, 0.2.0, 0.3.0 or 0.3.1
 
-Keep SSH or a local console available. Download the [0.3.1 zip and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.1) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
+Keep SSH or a local console available. Download the [0.3.2 zip and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.2) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
 
 ```sh
-grep '  UltraRDP-0.3.1-arm64.zip$' SHA256SUMS | shasum -a 256 -c -
-ditto -x -k UltraRDP-0.3.1-arm64.zip .
-cd UltraRDP-0.3.1-arm64
+grep '  UltraRDP-0.3.2-arm64.zip$' SHA256SUMS | shasum -a 256 -c -
+ditto -x -k UltraRDP-0.3.2-arm64.zip .
+cd UltraRDP-0.3.2-arm64
 ./upgrade.sh --check
 sudo ./upgrade.sh
 ```
@@ -28,17 +28,17 @@ The app identifier is unchanged, but macOS may still tie privacy grants to the o
 
 ## 2. Download and verify
 
-Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.1) in one empty folder and change to that folder in Terminal.
+Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.2) in one empty folder and change to that folder in Terminal.
 
-- `UltraRDP-0.3.1-arm64.zip`
+- `UltraRDP-0.3.2-arm64.zip`
 - `Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg`
 - `SHA256SUMS`
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 pkgutil --check-signature Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg
-ditto -x -k UltraRDP-0.3.1-arm64.zip .
-cd UltraRDP-0.3.1-arm64
+ditto -x -k UltraRDP-0.3.2-arm64.zip .
+cd UltraRDP-0.3.2-arm64
 ./install.sh --check
 ```
 
@@ -83,7 +83,7 @@ sudo openssl x509 -in '/Library/Application Support/UltraRDP/broker/cert.pem' -n
 
 ## Sound and clipboard
 
-The 0.3.1 Windows profile enables Mac sound playback and two-way clipboard sharing after sign-in. During redirected playback UltraRDP mutes the Mac's default output if it has a mute switch. Control listening volume in Windows. A normal disconnect restores the previous mute state. If the app is forcibly killed, you may need to unmute the Mac manually. The pre-login worker has no access to either channel's desktop content. You still type your Mac password at the login screen.
+The 0.3.2 Windows profile enables Mac sound playback and two-way clipboard sharing after sign-in. During redirected playback UltraRDP mutes the Mac's default output if it has a mute switch. Control listening volume in Windows. A normal disconnect restores the previous mute state. If the app is forcibly killed, you may need to unmute the Mac manually. The pre-login worker has no access to either channel's desktop content. You still type your Mac password at the login screen.
 
 To update an existing profile, close Remote Desktop, open the `.rdp` file in a text editor and replace the matching lines. Add any missing line once. Save and reconnect.
 
@@ -115,10 +115,10 @@ sudo chmod 644 '/Library/Application Support/UltraRDP/transfer-dir'
 
 Allow removable volume access for UltraRDP if prompted. An absent or unsafe staging directory disables incoming file staging. The server will never substitute a system temporary directory. The files in the staging area are temporary, so always paste into a separate destination. Leave the source and destination volumes mounted and stay connected until the copy completes.
 
-- **Explorer to Finder** — Select a regular file and press Ctrl+C in Explorer. In the remote Finder window open the destination and choose Edit → Paste Item. The desktop stages the file on demand. If copying a folder fails, open it in Explorer and select its contents instead. Some Windows shell extensions intercept archive copies.
+- **Explorer to Finder** — Select a regular file and press Ctrl+C in Explorer. UltraRDP starts downloading the selection into the private directory immediately, even if you never paste. Finder receives the file URLs only after every file has arrived. For a large selection, allow time for the transfer before choosing Edit → Paste Item in the destination folder. Check the pasted files before deleting your originals. If copying a folder fails, open it in Explorer and select its contents instead. Some Windows shell extensions intercept archive copies.
 - **Finder to Explorer** — Select a file in Finder and choose Edit → Copy. Open the destination in Windows Explorer and press Ctrl+V. A new copy replaces the previous offer. Do not change the clipboard while a transfer is running.
 
-Use Finder for incoming transfers. A raw command-line read of the temporary placeholder can return zeros before Finder requests the contents. The current Windows-to-Mac implementation accepts up to 128 items, 8 GiB per file and 16 GiB total. Files need a known length. Both directions use relative names of up to 259 UTF-16 units.
+Keep enough space free for the selection on the staging volume. Changing the clipboard or disconnecting cancels pending transfers and removes the temporary files. An interrupted transfer does not publish a partial selection. If you used 0.3.1, check your earlier copies against the originals. They can contain zeros even when their file sizes look correct. The current Windows-to-Mac implementation accepts up to 128 items, 8 GiB per file and 16 GiB total. Files need a known length. Both directions use relative names of up to 259 UTF-16 units.
 
 The link carries file contents and relative names. It does not preserve all filesystem metadata. Use ordinary files with names valid on both systems. Symbolic links are skipped. Only paste files from sources you trust. To remove the staging location, disconnect, remove the `transfer-dir` setting and inspect the directory for leftovers before deleting it. The uninstaller removes the setting and leaves the external directory alone.
 

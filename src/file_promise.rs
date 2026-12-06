@@ -410,7 +410,7 @@ pub(crate) fn publish_if_current(
             unsafe { NSURL::fileURLWithPath(&ns) }.into()
         })
         .collect();
-    if urls.is_empty() {
+    if urls.len() != paths.len() {
         return false;
     }
     // NSPasteboard.writeObjects takes NSArray<NSPasteboardWriting>; NSURL
@@ -425,19 +425,19 @@ pub(crate) fn publish_if_current(
     // (NSPasteboard is not thread-safe). The changeCount read stays inside the
     // guard so no other writer can bump it between our write and the capture.
     let _pb_guard = crate::clipboard::pasteboard_guard();
-    let new_change_count = unsafe {
+    let (new_change_count, written) = unsafe {
         let pb = crate::clipboard::pasteboard();
         if !current(pb.changeCount() as i64) {
             return false;
         }
         crate::clipboard::begin_local_write(&pb);
-        pb.writeObjects(&array);
-        pb.changeCount() as i64
+        let written = pb.writeObjects(&array);
+        (pb.changeCount() as i64, written)
     };
     // Tell the Mac-side poller "we just wrote these; ignore the next
     // changeCount tick."
-    self_change_count.store(new_change_count, Ordering::Relaxed);
-    true
+    self_change_count.store(new_change_count, Ordering::Release);
+    written
 }
 
 /// Download a single file as a fan-out of RANGE chunks. Up to
