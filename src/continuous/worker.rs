@@ -108,7 +108,7 @@ async fn input(mut read: OwnedReadHalf, mut controls: Receiver) -> Result<()> {
 async fn video(
     res: Resolution,
     mut write: OwnedWriteHalf,
-    mut updates: impl RdpServerDisplayUpdates,
+    mut updates: crate::capture::macos::ScreenCaptureUpdates,
 ) -> Result<()> {
     let mut first = true;
     while let Some(update) = updates.next_update().await? {
@@ -123,7 +123,15 @@ async fn video(
                     !first || (b.x, b.y, w, h) == (0, 0, res.width, res.height),
                     "first console frame must cover the entire desktop"
                 );
-                wire::send_frame(&mut write, res, b.x, b.y, w, h, b.stride.get(), &b.data).await?;
+                wire::send_frame(
+                    &mut write,
+                    res,
+                    (b.x, b.y, w, h),
+                    b.stride.get(),
+                    &b.data,
+                    updates.take_reopened(),
+                )
+                .await?;
                 first = false;
             }
             DisplayUpdate::Resize(_) => anyhow::bail!("unexpected continuous desktop resize"),

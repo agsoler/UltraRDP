@@ -346,6 +346,9 @@ pub struct SharedDesktopSize {
     /// stretching to fill. `input.rs` reads this so mouse coords map into the
     /// centered content sub-rect instead of the whole frame.
     letterbox: Arc<AtomicBool>,
+    /// The input loop can wake a sleeping display while capture waits for
+    /// ScreenCaptureKit to list it again. Each continuous worker owns a copy.
+    pub(crate) capture_stopped: Arc<AtomicBool>,
 }
 
 impl SharedDesktopSize {
@@ -353,6 +356,7 @@ impl SharedDesktopSize {
         Self {
             packed: Arc::new(AtomicU32::new(pack_size(width, height))),
             letterbox: Arc::new(AtomicBool::new(false)),
+            capture_stopped: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2313,6 +2317,8 @@ pub(crate) mod macos {
         // bitmap cache starts in a known-good state; SCK's dirty rects
         // for frame 0 may not cover everything.
         seeded: bool,
+        // Remains set until the continuous worker sends the next full bitmap.
+        reopened: bool,
         // The "first frame delivered" debug line has been logged for this
         // capture stream. Separate from `seeded`, which on the EGFX path stays
         // false until the encoder takes a frame, so the line repeated per frame.
@@ -2885,6 +2891,7 @@ pub(crate) mod macos {
                 stream_config: config,
                 pending: std::collections::VecDeque::new(),
                 seeded: false,
+                reopened: false,
                 first_frame_logged: false,
                 force_full_frame,
                 cursor,
@@ -2919,9 +2926,16 @@ pub(crate) mod macos {
             })
         }
 
+        pub(crate) fn take_reopened(&mut self) -> bool {
+            std::mem::take(&mut self.reopened)
+        }
+
         /// Waits for the display of a capture SCK stopped to come back (a
         /// display sleep removes it until wake), then captures it again.
         async fn reopen_stream(&mut self) {
+            self.desktop_size
+                .capture_stopped
+                .store(true, Ordering::Release);
             let started = Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2960,7 +2974,11 @@ pub(crate) mod macos {
                         self.stream = stream;
                         // The screen changed while the capture was down.
                         self.seeded = false;
+                        self.reopened = true;
                         self.first_frame_logged = false;
+                        self.desktop_size
+                            .capture_stopped
+                            .store(false, Ordering::Release);
                         tracing::info!(
                             display_id = self.display_id,
                             after_ms = started.elapsed().as_millis() as u64,
@@ -3888,6 +3906,11 @@ mod tests {
         let clone = size.clone();
         clone.set(u16::MAX, 1);
         assert_eq!(size.get(), (u16::MAX, 1));
+        assert!(!clone.capture_stopped.load(Ordering::Acquire));
+        size.capture_stopped.store(true, Ordering::Release);
+        assert!(clone.capture_stopped.load(Ordering::Acquire));
+        let other = SharedDesktopSize::new(1512, 982);
+        assert!(!other.capture_stopped.load(Ordering::Acquire));
     }
 
     #[test]

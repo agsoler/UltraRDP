@@ -6,8 +6,8 @@
 <key>CFBundleDisplayName</key><string>UltraRDP</string>
 <key>CFBundleName</key><string>UltraRDP</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.3</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>0.3.4</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>Accept Remote Desktop connections from the configured local network.</string>

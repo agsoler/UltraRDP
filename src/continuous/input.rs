@@ -12,6 +12,11 @@ use ironrdp_server::{
     KeyboardEvent as Key, MouseButton, MouseEvent as Mouse, RdpServerInputHandler,
 };
 use std::os::unix::fs::MetadataExt;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 use tracing::dispatcher::{self, Dispatch};
 
 const HELPER: &str = "/Library/PrivilegedHelperTools/macrdp-vhid";
@@ -159,8 +164,67 @@ enum Backend {
     Desktop(MacInputHandler),
 }
 
+struct DisplayWake {
+    stopped: Arc<AtomicBool>,
+    last_input: Option<Instant>,
+    last_wake: Option<Instant>,
+    wake: fn(),
+    asleep: fn() -> bool,
+}
+
+impl DisplayWake {
+    fn new(stopped: Arc<AtomicBool>) -> Self {
+        Self {
+            stopped,
+            last_input: None,
+            last_wake: None,
+            wake: crate::virtual_display::wake_display,
+            asleep: crate::virtual_display::any_display_asleep,
+        }
+    }
+
+    fn on_input(&mut self, event: &Event, now: Instant) {
+        // Protocol synchronisation, synthetic releases and resets are not user
+        // activity. In particular they must not keep a locked display awake.
+        if !matches!(
+            event,
+            Event::Keyboard(Key::Pressed { .. } | Key::UnicodePressed(_))
+                | Event::Mouse(
+                    Mouse::Move { .. }
+                        | Mouse::RelMove { .. }
+                        | Mouse::Button { pressed: true, .. }
+                        | Mouse::ButtonRel { pressed: true, .. }
+                        | Mouse::HorizontalScroll { .. }
+                        | Mouse::VerticalScroll { .. }
+                        | Mouse::Scroll { .. }
+                )
+        ) {
+            return;
+        }
+        let idle = self
+            .last_input
+            .replace(now)
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2));
+        if self
+            .last_wake
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return;
+        }
+        // A sleeping virtual panel can disappear from the online list. Use
+        // capture state first, then check for sleep on the first event after
+        // a pause in case the stream has not reported its termination yet.
+        if self.stopped.load(Ordering::Acquire) || (idle && (self.asleep)()) {
+            self.last_wake = Some(now);
+            (self.wake)();
+            tracing::info!("requested display wake for active console");
+        }
+    }
+}
+
 pub struct Receiver {
     backend: Backend,
+    display: DisplayWake,
     // The stock desktop handler has optional tracing of individual keys.
     // Suppress it locally even when the rest of the worker uses debug logging.
     quiet: Dispatch,
@@ -168,6 +232,7 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn new(login: bool, size: SharedDesktopSize, display_id: u32) -> Result<Self> {
+        let display = DisplayWake::new(size.capture_stopped.clone());
         let backend = if login {
             // Never execute a helper whose path came from the network process.
             let meta = std::fs::symlink_metadata(HELPER)?;
@@ -190,6 +255,7 @@ impl Receiver {
         };
         Ok(Self {
             backend,
+            display,
             quiet: Dispatch::none(),
         })
     }
@@ -214,6 +280,7 @@ impl Receiver {
                 anyhow::bail!("invalid input packet");
             }
         };
+        self.display.on_input(&event, Instant::now());
         let handler: &mut dyn RdpServerInputHandler = match &mut self.backend {
             Backend::Login(h) => h,
             Backend::Desktop(h) => h,
@@ -354,10 +421,68 @@ mod tests {
         (
             Receiver {
                 backend: Backend::Login(handler),
+                display: DisplayWake {
+                    wake: || panic!("unexpected display wake"),
+                    asleep: || false,
+                    ..DisplayWake::new(Arc::new(AtomicBool::new(false)))
+                },
                 quiet: Dispatch::none(),
             },
             sink,
         )
+    }
+
+    #[test]
+    fn sleeping_capture_wakes_once_on_input_and_retries_without_replaying() {
+        use std::sync::atomic::AtomicUsize;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        let (mut receiver, sink) = login();
+        receiver.display.wake = || {
+            WAKES.fetch_add(1, Ordering::Relaxed);
+        };
+        receiver.display.stopped.store(true, Ordering::Release);
+        for packet in [
+            [0; 16],
+            packet(SYNC, 0, false, 0, 0),
+            packet(KEY_UP, 0x2a, false, 0, 0),
+            packet(UNICODE_UP, 0, false, 97, 0),
+            packet(BUTTON, 1, false, 100, 200),
+        ] {
+            receiver.accept(packet).unwrap();
+        }
+        assert!(receiver.accept([255; 16]).is_err());
+        assert_eq!(WAKES.load(Ordering::Relaxed), 0);
+        sink.log.lock().unwrap().clear();
+        let mouse = packet(MOVE, 0, false, 1000, 750);
+        receiver.accept(mouse).unwrap();
+        assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+        let start = receiver.display.last_wake.unwrap();
+        let key = decode(packet(KEY_DOWN, 0x2a, false, 0, 0)).unwrap();
+        receiver
+            .display
+            .on_input(&key, start + Duration::from_millis(30));
+        assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+        receiver
+            .display
+            .on_input(&key, start + Duration::from_secs(2));
+        assert_eq!(WAKES.load(Ordering::Relaxed), 2);
+        receiver.display.stopped.store(false, Ordering::Release);
+        receiver
+            .display
+            .on_input(&key, start + Duration::from_secs(20));
+        assert_eq!(WAKES.load(Ordering::Relaxed), 2);
+        receiver.display.asleep = || true;
+        receiver
+            .display
+            .on_input(&key, start + Duration::from_secs(40));
+        assert_eq!(WAKES.load(Ordering::Relaxed), 3);
+        let log = sink.log.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|e| matches!(e, SinkItem::Warp(_)))
+                .count(),
+            1
+        );
     }
 
     #[test]

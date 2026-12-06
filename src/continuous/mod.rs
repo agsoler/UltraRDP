@@ -453,7 +453,7 @@ mod tests {
                 assert_eq!(Resolution::read(&mut sock).await.unwrap(), session.size);
                 let ticket = redirect::ticket(&mut sock).await.unwrap();
                 let frame = [epoch as u8; 4];
-                wire::send_frame(&mut sock, session.size, 0, 0, 1, 1, 4, &frame)
+                wire::send_frame(&mut sock, session.size, (0, 0, 1, 1), 4, &frame, false)
                     .await
                     .unwrap();
                 frames

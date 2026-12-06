@@ -1,5 +1,5 @@
 //! The RDP surface belongs to the connection, not to either macOS session.
-//! Switching capture workers changes pixels and forces an IDR on that surface.
+//! Switching workers or reopening capture forces an IDR on that same surface.
 
 use super::{wire::Frame, Resolution, Session};
 use crate::{capture::SharedDesktopSize, h264::Gfx};
@@ -160,7 +160,7 @@ impl RdpServerDisplay for Display {
             pointer: true,
             force_idr: true,
             dirty: true,
-            epoch: None,
+            source: None,
             flushes: 0,
             next_send: now,
             black: Vec::new(),
@@ -182,7 +182,7 @@ struct Updates {
     pointer: bool,
     force_idr: bool,
     dirty: bool,
-    epoch: Option<u64>,
+    source: Option<(u64, u64)>,
     flushes: u8,
     next_send: Instant,
     black: Vec<u8>,
@@ -214,7 +214,7 @@ impl Updates {
             self.dirty |= slot.has_changed();
             slot.clone().filter(|frame| frame.session == self.session)
         };
-        let epoch = latest.as_ref().map(|f| f.epoch);
+        let source = latest.as_ref().map(|f| f.source());
         let bgra = match latest.as_ref() {
             Some(f) => {
                 anyhow::ensure!(
@@ -230,7 +230,7 @@ impl Updates {
                 self.black.as_slice()
             }
         };
-        let keyframe = self.force_idr || epoch != self.epoch;
+        let keyframe = self.force_idr || source != self.source;
         let flush = !self.dirty && !keyframe;
         if !self
             .gfx
@@ -242,7 +242,10 @@ impl Updates {
             self.force_idr = true;
             return Ok(());
         }
-        self.epoch = epoch;
+        if source != self.source && source.is_some_and(|(_, capture)| capture != 0) {
+            tracing::info!("requested H.264 keyframe after capture restart");
+        }
+        self.source = source;
         self.force_idr = false;
         self.dirty = false;
         // As in macrdp's native capture loop, flush mstsc's presentation

@@ -1,22 +1,22 @@
-# Deploy UltraRDP 0.3.3
+# Deploy UltraRDP 0.3.4
 
 This is an unsupported personal build for one Apple silicon Mac, one local user and a trusted /24 LAN. Use it at your own risk. The installer adds a privileged login worker and a virtual input driver service. **Anyone with the RDP password can control the unlocked Mac.** Disconnecting does not lock it. Lock the Mac before you leave. Never forward this port to the Internet.
 
-## Upgrade from 0.1.0, 0.2.0, 0.3.0, 0.3.1 or 0.3.2
+## Upgrade from 0.1.0, 0.2.0, 0.3.0, 0.3.1, 0.3.2 or 0.3.3
 
-Keep SSH or a local console available. Download the [0.3.3 zip and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.3) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
+Keep SSH or a local console available. Download the [0.3.4 zip and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.4) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
 
 ```sh
-grep '  UltraRDP-0.3.3-arm64.zip$' SHA256SUMS | shasum -a 256 -c - &&
-ditto -x -k UltraRDP-0.3.3-arm64.zip . &&
-cd UltraRDP-0.3.3-arm64 &&
+grep '  UltraRDP-0.3.4-arm64.zip$' SHA256SUMS | shasum -a 256 -c - &&
+ditto -x -k UltraRDP-0.3.4-arm64.zip . &&
+cd UltraRDP-0.3.4-arm64 &&
 ./upgrade.sh --check &&
 sudo ./upgrade.sh
 ```
 
 Stop if verification fails. The upgrade checks the installed version and helper, replaces the app and preserves your password, certificate, account, settings and startup jobs. It keeps the configuration command installed by 0.2.0 and adds it for 0.1.0. Running processes stay on the previous version until restart.
 
-The app identifier is unchanged, but macOS may still tie privacy grants to the old binary. Refresh the existing entry in both panes listed in section 3. If necessary, select UltraRDP, click **−**, then add the installed copy again with **+**. Save work and restart the Mac. **Update your existing Windows profile** using [Sound and clipboard](#sound-and-clipboard) before reconnecting. Earlier templates disabled both features. Keep your address, username and resolution.
+The app identifier is unchanged, but macOS may still tie privacy grants to the old binary. Refresh the existing entry in both panes listed in section 3. If necessary, select UltraRDP, click **−**, then add the installed copy again with **+**. Save work and restart the Mac. Keep your existing 0.3.3 Windows profile. For older profiles, check [Sound and clipboard](#sound-and-clipboard). After reconnecting, [test recovery from display sleep](#check-display-sleep-recovery).
 
 ## 1. Check the Mac and keep a way back in
 
@@ -28,17 +28,17 @@ The app identifier is unchanged, but macOS may still tie privacy grants to the o
 
 ## 2. Download and verify
 
-Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.3) in one empty folder and change to that folder in Terminal.
+Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.4) in one empty folder and change to that folder in Terminal.
 
-- `UltraRDP-0.3.3-arm64.zip`
+- `UltraRDP-0.3.4-arm64.zip`
 - `Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg`
 - `SHA256SUMS`
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 pkgutil --check-signature Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg
-ditto -x -k UltraRDP-0.3.3-arm64.zip .
-cd UltraRDP-0.3.3-arm64
+ditto -x -k UltraRDP-0.3.4-arm64.zip .
+cd UltraRDP-0.3.4-arm64
 ./install.sh --check
 ```
 
@@ -88,9 +88,19 @@ sudo openssl x509 -in '/Library/Application Support/UltraRDP/broker/cert.pem' -n
 
 Both checks passed on 0.3.3 after a headless restart. In an earlier session, macOS rejected the password on reconnect. We could not reproduce that failure after the restart. If input looks wrong, click the password field, type three harmless letters, check for three dots and erase them. Check Caps Lock, the keyboard layout and the number row before retrying. Stop after a rejection and use your recovery access to avoid an account lockout. Never type your password into a visible text field for diagnosis.
 
+### Check display sleep recovery
+
+UltraRDP 0.3.4 requests a display wake on remote input and refreshes the H.264 picture when screen capture resumes. The Mac must be awake and reachable on the network. Your display timeout and screen lock settings stay in effect.
+
+1. Keep the RDP window connected and choose **Apple menu → Lock Screen**. Wait for the display to sleep. To test immediately, run `pmset displaysleepnow` from a separate SSH session on the Mac. This turns off the display without changing the sleep timer.
+2. In the same RDP window, move the pointer or press and release Shift. Wait for a fresh lock screen before typing. Check that the clock is current and the password field responds. Unlock with the Mac password.
+3. Drag a window and type in Finder. Confirm that the picture updates across the entire desktop without reconnecting. Repeat the test after a second sleep cycle.
+
+If the picture stays frozen, compare `pmset -g log` with the timestamps in `/Library/Application Support/UltraRDP/desktop.log`. Look for display off and on events and a capture restart. A stopped capture during sleep is expected. If the display stays asleep, run `caffeinate -u -t 5` over SSH to request a temporary wake. This leaves a locked session locked.
+
 ## Sound and clipboard
 
-The 0.3.3 Windows profile enables Mac sound playback and two-way clipboard sharing after sign-in. During redirected playback UltraRDP mutes the Mac's default output if it has a mute switch. Control listening volume in Windows. A normal disconnect restores the previous mute state. If the app is forcibly killed, you may need to unmute the Mac manually. The pre-login worker has no access to either channel's desktop content. You still type your Mac password at the login screen.
+The 0.3.4 Windows profile enables Mac sound playback and two-way clipboard sharing after sign-in. During redirected playback UltraRDP mutes the Mac's default output if it has a mute switch. Control listening volume in Windows. A normal disconnect restores the previous mute state. If the app is forcibly killed, you may need to unmute the Mac manually. The pre-login worker has no access to either channel's desktop content. You still type your Mac password at the login screen.
 
 To update an existing profile, close Remote Desktop, open the `.rdp` file in a text editor and replace the matching lines. Add any missing line once. Save and reconnect.
 
@@ -181,6 +191,7 @@ sudo tail -n 20 "/Library/Application Support/UltraRDP/"{broker,driver,login,des
 | --- | --- |
 | No listener | Confirm the reserved address, firewall, password file permissions and broker log. A bind failure before DHCP completes can clear on the next launchd retry. |
 | No picture or control | Check both privacy grants for the installed app, the driver state and login log. The login picture waits for both devices. The worker retries stalled startup. |
+| Frozen after inactivity | Follow the [display wake check](#check-display-sleep-recovery) before reconnecting. |
 | No sound after sign-in | Check the profile's playback setting, Windows volume mixer, output device and the Mac's Screen & System Audio Recording grant for UltraRDP. |
 | Paste does nothing | Enable Clipboard in the Windows profile, reconnect and copy fresh plain text after the desktop appears. Check any macOS paste prompt and client policy. |
 | Black screen on reconnect | Close the client fully and reconnect. Automatic blank-screen recovery is off because zero rendering times sometimes disconnected a working client. |
