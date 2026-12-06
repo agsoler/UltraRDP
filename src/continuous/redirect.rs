@@ -2,7 +2,7 @@
 //! Large picture writes and clipboard transfers never hold up each other's input.
 //! A per-attachment ticket pairs it with the live display. No new TCP port,
 //! no persistent files, and no such stream in the privileged login worker.
-use super::{clip, console, peer, session_path, sound};
+use super::{clip, console, file_wire::MAX_MESSAGE, files::Message, peer, session_path, sound};
 use anyhow::{ensure, Result};
 use std::{
     future::{pending, Future},
@@ -12,7 +12,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::watch,
+    sync::{mpsc, watch},
     time::{interval, timeout, MissedTickBehavior},
 };
 
@@ -35,12 +35,14 @@ const CAPS: u8 = 1;
 const LOCK: u8 = 2;
 const TEXT: u8 = 3;
 const PCM: u8 = 4;
+const FILE: u8 = 5;
 const AUDIO: u8 = 1;
 const CLIP: u8 = 2;
 type Writer = tokio::net::unix::OwnedWriteHalf;
 
 fn valid(tag: u8, n: usize) -> bool {
     match tag {
+        FILE => (1..=MAX_MESSAGE).contains(&n),
         TEXT => n <= clip::MAX_BYTES,
         PCM => n > 0 && n <= sound::MAX_PCM && n % 4 == 0,
         CAPS | LOCK => n == 1,
@@ -79,6 +81,7 @@ pub(super) struct Session {
     source: sound::Source,
     guard: clip::Guard,
     text: watch::Receiver<Option<String>>,
+    files: mpsc::Receiver<Message>,
 }
 
 impl Channels {
@@ -90,11 +93,12 @@ impl Channels {
             // Fail only optional redirection if randomness is unavailable.
             t[4..].fill(0);
         }
-        let (guard, text) = self.clip.attach();
+        let (guard, text, files) = self.clip.attach();
         Session {
             ticket: t,
             guard,
             text,
+            files,
             audio: self.audio.subscribe(),
             source: self.audio.source(),
         }
@@ -111,6 +115,7 @@ impl Session {
         let Self {
             guard,
             mut text,
+            mut files,
             mut audio,
             source,
             ..
@@ -127,8 +132,9 @@ impl Session {
                         tracing::info!(locked, "desktop redirection lock state");
                     }
                     TEXT if !locked => guard.from_mac(String::from_utf8(data)?),
+                    FILE if !locked => guard.from_files(Message::decode(&data)?),
                     PCM if !locked => source.push(data),
-                    TEXT | PCM => (),
+                    FILE | TEXT | PCM => (),
                     _ => anyhow::bail!("invalid desktop channel direction"),
                 }
             }
@@ -148,6 +154,12 @@ impl Session {
                         biased;
                         c = audio.changed() => { c?; break; }
                         c = clip.changed(), if have_clip => { have_clip = c.is_ok(); break; }
+                        file = files.recv(), if have_clip => {
+                            let Some(msg) = file else { have_clip=false; break; };
+                            if caps & CLIP != 0 {
+                                send(&mut w,FILE,&msg.encode()?).await?;
+                            }
+                        }
                         c = text.changed(), if have_clip => {
                             if c.is_err() { have_clip = false; break; }
                             let value = text.borrow_and_update().clone();
@@ -186,6 +198,7 @@ impl Endpoint<'_> {
         let (mut r, w) = stream.into_split();
         let (caps, state) = watch::channel(0u8);
         let (paste, from_client) = watch::channel(None);
+        let (publish, destination) = watch::channel::<Option<mpsc::Sender<Message>>>(None);
         let inbound = async {
             loop {
                 let (tag, data) = read(&mut r).await?;
@@ -198,6 +211,14 @@ impl Endpoint<'_> {
                             paste.send_replace(Some(String::from_utf8(data)?));
                         }
                     }
+                    FILE => {
+                        if *caps.borrow() & CLIP != 0 && unlocked() {
+                            let dest = destination.borrow().clone();
+                            if let Some(dest) = dest {
+                                let _ = dest.send(Message::decode(&data)?).await;
+                            }
+                        }
+                    }
                     _ => anyhow::bail!("invalid broker channel direction"),
                 }
             }
@@ -206,7 +227,7 @@ impl Endpoint<'_> {
         };
         tokio::select! {
             result = inbound => result,
-            result = desktop(display, w, state, from_client) => result,
+            result = desktop(display, w, state, from_client, publish) => result,
         }
     }
 }
@@ -221,16 +242,20 @@ async fn desktop(
     mut w: Writer,
     mut caps: watch::Receiver<u8>,
     mut paste: watch::Receiver<Option<String>>,
+    publish: watch::Sender<Option<mpsc::Sender<Message>>>,
 ) -> Result<()> {
     let mut poll = interval(Duration::from_millis(150));
     poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut previous = None;
     let mut capture: Option<sound::Capture> = None;
+    let mut playback = super::output::Playback::default();
     let mut forwarder = None;
+    let mut files_out = None;
     let (copies, mut copied) = watch::channel(None);
     loop {
         let open = unlocked();
         let requested = *caps.borrow_and_update();
+        playback.update(requested & AUDIO != 0);
         let flags = if open { requested } else { 0 };
         if previous != Some((open, flags)) {
             tracing::info!(
@@ -251,8 +276,21 @@ async fn desktop(
                 // while locked. Deactivation drops the polling task inline.
                 paste.borrow_and_update();
                 copied.borrow_and_update();
-                forwarder = (flags & CLIP != 0)
-                    .then(|| Box::pin(clip::desktop(copies.clone(), paste.clone())));
+                publish.send_replace(None);
+                forwarder = None;
+                files_out = None;
+                if flags & CLIP != 0 {
+                    let (send_file, outbound) = mpsc::channel(4);
+                    let (to_desktop, receive_file) = mpsc::channel(8);
+                    publish.send_replace(Some(to_desktop));
+                    files_out = Some(outbound);
+                    forwarder = Some(Box::pin(clip::desktop(
+                        copies.clone(),
+                        paste.clone(),
+                        send_file,
+                        receive_file,
+                    )));
+                }
             }
             previous = Some((open, flags));
         }
@@ -261,7 +299,16 @@ async fn desktop(
             _ = poll.tick() => {}
             result = async { forwarder.as_mut().unwrap().as_mut().await }, if forwarder.is_some() => {
                 if let Err(e) = result {tracing::warn!(%e,"clipboard stopped");}
+                publish.send_replace(None);
+                files_out = None;
                 forwarder = None;
+            }
+            file = async { files_out.as_mut().unwrap().recv().await }, if files_out.is_some() => {
+                if let Some(msg) = file {
+                    if unlocked() {
+                        send(&mut w,FILE,&msg.encode()?).await?;
+                    }
+                } else { files_out = None; }
             }
             c = copied.changed(), if forwarder.is_some() => {
                 c?;

@@ -3,7 +3,11 @@
 //! Neither the login agent nor the desktop agent knows the RDP credential.
 mod clip;
 mod display;
+mod file_wire;
+mod files;
+mod incoming;
 mod input;
+mod output;
 mod redirect;
 mod resolution;
 mod sound;

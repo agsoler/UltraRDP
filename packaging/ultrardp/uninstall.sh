@@ -79,7 +79,7 @@ for dir in "$base"/{desktop,login,broker}; do
     if [[ -d "$dir" ]]; then rmdir "$dir" || die "Check leftover files in $dir before retrying."; fi
 done
 if dscl . -read "/Users/$account" >/dev/null 2>&1; then dscl . -delete "/Users/$account"; fi
-rm -f "$base"/{broker,desktop,login,driver}.log "$base"/{created-helper-dir,helper.sha256,server.conf,configure.sh,job.tmp}
+rm -f "$base"/{broker,desktop,login,driver}.log "$base"/{created-helper-dir,helper.sha256,server.conf,configure.sh,transfer-dir,job.tmp}
 rm "$base/receipt"
 rmdir "$base" || echo 'The state directory contains extra files and was kept.'
 echo 'UltraRDP removed. Revoke its Screen Recording and Accessibility grants in System Settings.'

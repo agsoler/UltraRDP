@@ -6,10 +6,11 @@
 <key>CFBundleDisplayName</key><string>UltraRDP</string>
 <key>CFBundleName</key><string>UltraRDP</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.3.1</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>Accept Remote Desktop connections from the configured local network.</string>
 <key>NSScreenCaptureUsageDescription</key><string>Share the Mac display and, after sign-in, system audio with your authenticated Remote Desktop client.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>Read files you copy and stage Windows files for pasting on the configured removable volume.</string>
 </dict></plist>

@@ -1,15 +1,15 @@
-# Deploy UltraRDP 0.3.0
+# Deploy UltraRDP 0.3.1
 
 This is an unsupported personal build for one Apple silicon Mac, one local user and a trusted /24 LAN. Use it at your own risk. The installer adds a privileged login worker and a virtual input driver service. **Anyone with the RDP password can control the unlocked Mac.** Disconnecting does not lock it. Lock the Mac before you leave. Never forward this port to the Internet.
 
-## Upgrade from 0.1.0 or 0.2.0
+## Upgrade from 0.1.0, 0.2.0 or 0.3.0
 
-Keep SSH or a local console available. Download the [0.3.0 zip and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.0) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
+Keep SSH or a local console available. Download the [0.3.1 zip and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.1) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
 
 ```sh
-grep '  UltraRDP-0.3.0-arm64.zip$' SHA256SUMS | shasum -a 256 -c -
-ditto -x -k UltraRDP-0.3.0-arm64.zip .
-cd UltraRDP-0.3.0-arm64
+grep '  UltraRDP-0.3.1-arm64.zip$' SHA256SUMS | shasum -a 256 -c -
+ditto -x -k UltraRDP-0.3.1-arm64.zip .
+cd UltraRDP-0.3.1-arm64
 ./upgrade.sh --check
 sudo ./upgrade.sh
 ```
@@ -28,17 +28,17 @@ The app identifier is unchanged, but macOS may still tie privacy grants to the o
 
 ## 2. Download and verify
 
-Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.0) in one empty folder and change to that folder in Terminal.
+Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.1) in one empty folder and change to that folder in Terminal.
 
-- `UltraRDP-0.3.0-arm64.zip`
+- `UltraRDP-0.3.1-arm64.zip`
 - `Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg`
 - `SHA256SUMS`
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 pkgutil --check-signature Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg
-ditto -x -k UltraRDP-0.3.0-arm64.zip .
-cd UltraRDP-0.3.0-arm64
+ditto -x -k UltraRDP-0.3.1-arm64.zip .
+cd UltraRDP-0.3.1-arm64
 ./install.sh --check
 ```
 
@@ -83,7 +83,7 @@ sudo openssl x509 -in '/Library/Application Support/UltraRDP/broker/cert.pem' -n
 
 ## Sound and clipboard
 
-The 0.3.0 Windows profile enables Mac sound playback and two-way plain text sharing after sign-in. The pre-login worker has no access to either channel's desktop content. You still type your Mac password at the login screen.
+The 0.3.1 Windows profile enables Mac sound playback and two-way clipboard sharing after sign-in. During redirected playback UltraRDP mutes the Mac's default output if it has a mute switch. Control listening volume in Windows. A normal disconnect restores the previous mute state. If the app is forcibly killed, you may need to unmute the Mac manually. The pre-login worker has no access to either channel's desktop content. You still type your Mac password at the login screen.
 
 To update an existing profile, close Remote Desktop, open the `.rdp` file in a text editor and replace the matching lines. Add any missing line once. Save and reconnect.
 
@@ -97,9 +97,30 @@ In Remote Desktop Connection, the equivalent settings are **Show Options → Loc
 
 1. **Sound.** After sign-in, play a short sound on the Mac. In Mac Terminal, try `afplay /System/Library/Sounds/Glass.aiff`. Listen on the Windows playback device. The Windows microphone stays local.
 2. **Windows to Mac.** Copy a fresh line such as `London → Zürich £42` in Notepad. Use **Edit → Paste** in TextEdit. If macOS asks about pasting from another app, allow access for UltraRDP if you trust the connection.
-3. **Mac to Windows.** Copy a different line in TextEdit and paste it into Notepad. Repeat after disconnecting and reconnecting. Use fresh text for each test. The clipboard carries fresh Unicode plain text up to 1 MiB in UTF-8. It skips Mac clipboard items marked concealed, transient or remote. If macOS asks whether UltraRDP may paste from other apps, allow it for Mac-to-Windows copies. Images, rich formatting, files and folders are outside its scope.
+3. **Mac to Windows.** Copy a different line in TextEdit and paste it into Notepad. Repeat after disconnecting and reconnecting. Use fresh text for each test. The clipboard carries fresh Unicode plain text up to 1 MiB in UTF-8. It skips Mac clipboard items marked concealed, transient or remote. If macOS asks whether UltraRDP may paste from other apps, allow it for Mac-to-Windows copies. Images and rich formatting are outside its scope.
 
-**Privacy.** Text copied while connected can reach the other computer, including passwords and tokens. To disable sharing, set `redirectclipboard:i:0` and reconnect. To disable remote playback, set `audiomode:i:2` and reconnect. Neither change requires a Mac restart.
+**Privacy.** Text and files copied while connected can reach the other computer, including passwords and tokens. To disable sharing, set `redirectclipboard:i:0` and reconnect. To disable remote playback, set `audiomode:i:2` and reconnect. Neither change requires a Mac restart.
+
+## File copy and paste
+
+This uses the Remote Desktop clipboard. Leave drive redirection off. The login screen has no access to file transfers. Copy files **after** the desktop appears. Before a Windows-to-Mac transfer, configure a private directory on a mounted local APFS volume. Use a new directory owned by the Mac desktop user. Substitute your own volume and path below.
+
+```sh
+dest='/Volumes/Example/UltraRDP-Transfers'
+mkdir -m 700 "$dest"
+printf '%s\n' "$dest" | sudo tee '/Library/Application Support/UltraRDP/transfer-dir' >/dev/null
+sudo chown root:wheel '/Library/Application Support/UltraRDP/transfer-dir'
+sudo chmod 644 '/Library/Application Support/UltraRDP/transfer-dir'
+```
+
+Allow removable volume access for UltraRDP if prompted. An absent or unsafe staging directory disables incoming file staging. The server will never substitute a system temporary directory. The files in the staging area are temporary, so always paste into a separate destination. Leave the source and destination volumes mounted and stay connected until the copy completes.
+
+- **Explorer to Finder** — Select a regular file and press Ctrl+C in Explorer. In the remote Finder window open the destination and choose Edit → Paste Item. The desktop stages the file on demand. If copying a folder fails, open it in Explorer and select its contents instead. Some Windows shell extensions intercept archive copies.
+- **Finder to Explorer** — Select a file in Finder and choose Edit → Copy. Open the destination in Windows Explorer and press Ctrl+V. A new copy replaces the previous offer. Do not change the clipboard while a transfer is running.
+
+Use Finder for incoming transfers. A raw command-line read of the temporary placeholder can return zeros before Finder requests the contents. The current Windows-to-Mac implementation accepts up to 128 items, 8 GiB per file and 16 GiB total. Files need a known length. Both directions use relative names of up to 259 UTF-16 units.
+
+The link carries file contents and relative names. It does not preserve all filesystem metadata. Use ordinary files with names valid on both systems. Symbolic links are skipped. Only paste files from sources you trust. To remove the staging location, disconnect, remove the `transfer-dir` setting and inspect the directory for leftovers before deleting it. The uninstaller removes the setting and leaves the external directory alone.
 
 ## Change the RDP password
 

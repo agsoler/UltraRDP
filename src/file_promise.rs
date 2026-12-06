@@ -114,6 +114,16 @@ impl DownloadRouter {
         (sid, rx)
     }
 
+    /// Keep the stream counter monotonic across an offer change. Dropping
+    /// the senders wakes any Finder readers waiting on the superseded copy.
+    pub(crate) fn cancel_all(&self) {
+        self.pending.lock().unwrap().clear();
+    }
+
+    pub(crate) fn cancel(&self, id: u32) {
+        self.pending.lock().unwrap().remove(&id);
+    }
+
     /// Backend's `on_file_contents_response` calls this; routes the
     /// response to whichever task is awaiting this `stream_id`. Dropped
     /// silently if no one's waiting (e.g. paste was cancelled).
@@ -380,8 +390,17 @@ pub fn reap_stale() {
 }
 
 fn publish_to_pasteboard(paths: &[PathBuf], self_change_count: &SelfChangeCount) {
+    publish_if_current(paths, self_change_count, |_| true);
+}
+
+/// Check ownership while holding the same guard as the actual write.
+pub(crate) fn publish_if_current(
+    paths: &[PathBuf],
+    self_change_count: &SelfChangeCount,
+    current: impl FnOnce(i64) -> bool,
+) -> bool {
     if paths.is_empty() {
-        return;
+        return false;
     }
     let urls: Vec<Retained<NSURL>> = paths
         .iter()
@@ -392,7 +411,7 @@ fn publish_to_pasteboard(paths: &[PathBuf], self_change_count: &SelfChangeCount)
         })
         .collect();
     if urls.is_empty() {
-        return;
+        return false;
     }
     // NSPasteboard.writeObjects takes NSArray<NSPasteboardWriting>; NSURL
     // conforms to NSPasteboardWriting (under the `NSPasteboard` feature
@@ -408,6 +427,9 @@ fn publish_to_pasteboard(paths: &[PathBuf], self_change_count: &SelfChangeCount)
     let _pb_guard = crate::clipboard::pasteboard_guard();
     let new_change_count = unsafe {
         let pb = crate::clipboard::pasteboard();
+        if !current(pb.changeCount() as i64) {
+            return false;
+        }
         crate::clipboard::begin_local_write(&pb);
         pb.writeObjects(&array);
         pb.changeCount() as i64
@@ -415,6 +437,7 @@ fn publish_to_pasteboard(paths: &[PathBuf], self_change_count: &SelfChangeCount)
     // Tell the Mac-side poller "we just wrote these; ignore the next
     // changeCount tick."
     self_change_count.store(new_change_count, Ordering::Relaxed);
+    true
 }
 
 /// Download a single file as a fan-out of RANGE chunks. Up to
@@ -548,7 +571,7 @@ async fn chunk_task(
 /// pasted file, with no error. An empty answer (the file is shorter than its
 /// size said) fails, and so does an answer longer than asked for, which would
 /// otherwise be written over the next range.
-async fn fill_range<F, Fut>(
+pub(crate) async fn fill_range<F, Fut>(
     position: u64,
     size: u32,
     file: &std::fs::File,

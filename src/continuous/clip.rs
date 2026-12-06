@@ -1,15 +1,17 @@
-//! Text-only CLIPRDR. Only the signed-in worker touches NSPasteboard. Neither
+//! Text and file CLIPRDR. Only the signed-in worker touches NSPasteboard. Neither
 //! side publishes the clipboard already present when the session starts.
+use super::files::Message;
 use ironrdp_cliprdr::{
     backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory},
     pdu::{
-        ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
-        FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
-        OwnedFormatDataResponse,
+        ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsFlags,
+        FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest,
+        FormatDataResponse, LockDataId, OwnedFormatDataResponse,
     },
 };
 use ironrdp_server::{CliprdrServerFactory, ServerEvent, ServerEventSender};
 use std::{
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
@@ -21,6 +23,84 @@ use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 pub const MAX_BYTES: usize = 1024 * 1024;
 const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
 type Text = Option<String>;
+
+const FILE_QUEUE: usize = 8;
+const MAX_CHUNK: u32 = super::file_wire::MAX_DATA as u32;
+
+// Reject a whole offer if any descriptor could be dropped by the RDP codec.
+// Otherwise a file index on the wire might refer to another local file.
+fn valid_offer(files: &[FileDescriptor]) -> bool {
+    (1..=super::file_wire::MAX_FILES).contains(&files.len())
+        && files.iter().all(|file| {
+            let dir = file.relative_path.as_deref().unwrap_or("");
+            let component =
+                |s: &str| !matches!(s, "" | "." | "..") && !s.contains(['\0', ':', '/', '\\']);
+            component(&file.name)
+                && (file.relative_path.is_none() || dir.split('\\').all(component))
+                && file.name.encode_utf16().count()
+                    + dir.encode_utf16().count()
+                    + usize::from(!dir.is_empty())
+                    <= 259
+        })
+}
+
+fn valid_request(r: &FileContentsRequest, count: usize) -> bool {
+    usize::try_from(r.index).is_ok_and(|i| i < count)
+        && ((r.flags == FileContentsFlags::SIZE && r.position == 0 && r.requested_size == 8)
+            || (r.flags == FileContentsFlags::RANGE
+                && (1..=MAX_CHUNK).contains(&r.requested_size)
+                && r.position
+                    .checked_add(u64::from(r.requested_size))
+                    .is_some()))
+}
+
+// Stream IDs are scoped to a sender. Give each hop a new ID so that a
+// delayed answer cannot accidentally satisfy a new copy at the same index.
+struct Pending {
+    stream: u32,
+    size: bool,
+    limit: u32,
+    lock: Option<u32>,
+}
+impl Pending {
+    fn new(r: &FileContentsRequest) -> Self {
+        Self {
+            stream: r.stream_id,
+            size: r.flags == FileContentsFlags::SIZE,
+            limit: r.requested_size,
+            lock: r.data_id,
+        }
+    }
+    fn reply(self, r: FileContentsResponse<'_>) -> FileContentsResponse<'static> {
+        if r.is_error()
+            || r.data().len() > self.limit as usize
+            || (self.size && r.data().len() != 8)
+        {
+            FileContentsResponse::new_error(self.stream)
+        } else {
+            FileContentsResponse::new_data_response(self.stream, r.data().to_vec())
+        }
+    }
+}
+
+struct LocalFiles {
+    id: u32,
+    descriptors: Vec<FileDescriptor>,
+    dispatched: Arc<AtomicBool>,
+}
+struct RemoteFiles {
+    id: u32,
+    count: usize,
+    lock: Option<u32>,
+}
+#[derive(Default)]
+struct Transfers {
+    local: Option<LocalFiles>,
+    remote: Option<RemoteFiles>,
+    locks: HashSet<u32>,
+    from_windows: HashMap<u32, Pending>,
+    from_mac: HashMap<u32, Pending>,
+}
 
 fn valid(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_BYTES && !s.contains('\0')
@@ -66,7 +146,7 @@ pub struct Broker(Arc<Mutex<State>>);
 // Do not derive Debug on the state. It can hold both clipboard values.
 impl std::fmt::Debug for Broker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("UltraRDP text clipboard")
+        f.write_str("UltraRDP clipboard")
     }
 }
 
@@ -81,11 +161,16 @@ struct State {
     // Replacing this token invalidates queued events and pending replies.
     version: Arc<()>,
     retries: usize,
+    stream_files: bool,
+    next_id: u32,
+    files: Transfers,
 }
 
 struct Attached {
     enabled: watch::Sender<bool>,
     to_mac: watch::Sender<Text>,
+    file_tx: mpsc::Sender<Message>,
+    slots: Arc<Semaphore>,
     locked: bool,
 }
 
@@ -95,6 +180,12 @@ impl State {
     }
     fn invalidate(&mut self) {
         self.local = None;
+        // File and text traffic use separate queues. A delayed text update
+        // must not overwrite a newer file offer after the file queue drains.
+        if let Some(a) = &self.attached {
+            a.to_mac.send_if_modified(|old| old.take().is_some());
+        }
+        self.files = Transfers::default();
         self.version = Arc::new(());
         self.retries = 0;
     }
@@ -105,23 +196,69 @@ impl State {
             a.to_mac.send_replace(None);
         }
     }
-    fn push(&self, message: ClipboardMessage, sent: Option<Arc<AtomicBool>>) {
-        let Some(tx) = &self.tx else { return };
+    fn id(&mut self) -> Option<u32> {
+        self.next_id = self.next_id.checked_add(1)?;
+        Some(self.next_id)
+    }
+    fn relay(&mut self, message: Message) -> bool {
+        if self
+            .attached
+            .as_ref()
+            .is_some_and(|a| a.file_tx.try_send(message).is_ok())
+        {
+            true
+        } else {
+            // No further reads or writes after losing a cancellation or a
+            // stream reply. Never block the display on a stalled worker.
+            self.detach();
+            false
+        }
+    }
+    fn push(&self, message: ClipboardMessage, sent: Option<Arc<AtomicBool>>) -> bool {
+        let Some(tx) = &self.tx else { return false };
+        let permit = if matches!(
+            &message,
+            ClipboardMessage::SendInitiateFileCopy(_)
+                | ClipboardMessage::SendFileContentsRequest(_)
+                | ClipboardMessage::SendFileContentsResponse(_)
+        ) {
+            let Some(slot) = self
+                .attached
+                .as_ref()
+                .and_then(|a| a.slots.clone().try_acquire_owned().ok())
+            else {
+                return false;
+            };
+            Some(slot)
+        } else {
+            None
+        };
         let version = Arc::downgrade(&self.version);
         let (completion, _) = oneshot::channel();
-        let _ = tx.send(ServerEvent::ClipboardWithValidity {
+        tx.send(ServerEvent::ClipboardWithValidity {
             message,
             completion,
             is_current: Box::new(move || {
+                let _hold = &permit;
                 let current = version.strong_count() != 0;
                 if let Some(sent) = &sent {
                     sent.store(current, Ordering::Release);
                 }
                 current
             }),
-        });
+        })
+        .is_ok()
     }
     fn advertise(&self) {
+        if self.active() && self.stream_files {
+            if let Some(files) = &self.files.local {
+                self.push(
+                    ClipboardMessage::SendInitiateFileCopy(files.descriptors.clone()),
+                    Some(files.dispatched.clone()),
+                );
+                return;
+            }
+        }
         if self.active() && self.local.is_some() {
             self.push(
                 ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]),
@@ -138,15 +275,18 @@ pub struct Guard {
 }
 
 impl Broker {
-    pub fn attach(&self) -> (Guard, watch::Receiver<Text>) {
+    pub fn attach(&self) -> (Guard, watch::Receiver<Text>, mpsc::Receiver<Message>) {
         let mut s = self.0.lock().unwrap();
         s.detach();
         s.worker += 1;
         let (enabled, rx) = watch::channel(false);
         let (to_mac, incoming) = watch::channel(None);
+        let (file_tx, files) = mpsc::channel(FILE_QUEUE);
         s.attached = Some(Attached {
             enabled,
             to_mac,
+            file_tx,
+            slots: Arc::new(Semaphore::new(FILE_QUEUE)),
             locked: true,
         });
         (
@@ -156,6 +296,7 @@ impl Broker {
                 enabled: rx,
             },
             incoming,
+            files,
         )
     }
 }
@@ -191,6 +332,61 @@ impl Guard {
             s.advertise();
         }
     }
+    pub fn from_files(&self, message: Message) {
+        let mut s = self.broker.0.lock().unwrap();
+        if s.worker != self.worker || !s.active() {
+            return;
+        }
+        match message {
+            Message::Clear => s.invalidate(),
+            Message::Offer(id, descriptors) => {
+                s.invalidate();
+                if !s.stream_files || !valid_offer(&descriptors) {
+                    return;
+                }
+                s.files.local = Some(LocalFiles {
+                    id,
+                    descriptors,
+                    dispatched: Arc::new(AtomicBool::new(false)),
+                });
+                s.advertise();
+            }
+            Message::Request(mut r) => {
+                let original = Pending::new(&r);
+                let Some(offer) = s.files.remote.as_ref().filter(|offer| {
+                    r.data_id == Some(offer.id)
+                        && valid_request(&r, offer.count)
+                        && s.files.from_windows.len() < FILE_QUEUE
+                }) else {
+                    s.relay(Message::Reply(FileContentsResponse::new_error(r.stream_id)));
+                    return;
+                };
+                r.data_id = offer.lock;
+                let Some(id) = s.id() else {
+                    s.detach();
+                    return;
+                };
+                r.stream_id = id;
+                if s.push(ClipboardMessage::SendFileContentsRequest(r), None) {
+                    s.files.from_windows.insert(id, original);
+                } else {
+                    s.relay(Message::Reply(FileContentsResponse::new_error(
+                        original.stream,
+                    )));
+                }
+            }
+            Message::Reply(r) => {
+                if let Some(original) = s.files.from_mac.remove(&r.stream_id()) {
+                    if !s.push(
+                        ClipboardMessage::SendFileContentsResponse(original.reply(r)),
+                        None,
+                    ) {
+                        s.detach();
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Guard {
@@ -213,6 +409,7 @@ impl CliprdrBackendFactory for Broker {
         let mut s = self.0.lock().unwrap();
         s.detach();
         s.ready = false;
+        s.stream_files = false;
         s.channel += 1;
         Box::new(Backend {
             broker: self.clone(),
@@ -220,6 +417,7 @@ impl CliprdrBackendFactory for Broker {
             first: true,
             pending: None,
             wanted: Weak::new(),
+            want_format: TEXT,
             responses: Arc::new(Semaphore::new(2)),
         })
     }
@@ -232,8 +430,9 @@ struct Backend {
     first: bool,
     // A CLIPRDR reply has no ID. Only send a superseding request after
     // draining the already-dispatched reply from the previous clipboard.
-    pending: Option<(Weak<()>, Arc<AtomicBool>)>,
+    pending: Option<(Weak<()>, Arc<AtomicBool>, ClipboardFormatId)>,
     wanted: Weak<()>,
+    want_format: ClipboardFormatId,
     responses: Arc<Semaphore>,
 }
 
@@ -264,13 +463,32 @@ impl Backend {
         if self
             .pending
             .as_ref()
-            .is_some_and(|(_, sent)| sent.load(Ordering::Acquire))
+            .is_some_and(|(_, sent, _)| sent.load(Ordering::Acquire))
         {
             return;
         }
         let sent = Arc::new(AtomicBool::new(false));
-        self.pending = Some((std::mem::take(&mut self.wanted), sent.clone()));
-        s.push(ClipboardMessage::SendInitiatePaste(TEXT), Some(sent));
+        self.pending = Some((
+            std::mem::take(&mut self.wanted),
+            sent.clone(),
+            self.want_format,
+        ));
+        s.push(
+            ClipboardMessage::SendInitiatePaste(self.want_format),
+            Some(sent),
+        );
+    }
+    fn take_response(&mut self) -> Option<(Weak<()>, ClipboardFormatId)> {
+        let (version, sent, format) = self.pending.take()?;
+        if !sent.load(Ordering::Acquire) {
+            self.pending = Some((version, sent, format));
+            return None;
+        }
+        if version.strong_count() == 0 {
+            self.fetch();
+            return None;
+        }
+        Some((version, format))
     }
 }
 
@@ -279,9 +497,16 @@ impl CliprdrBackend for Backend {
         "/tmp"
     }
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-        ClipboardGeneralCapabilityFlags::empty()
+        ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+            | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
     }
-    fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+    fn on_process_negotiated_capabilities(&mut self, flags: ClipboardGeneralCapabilityFlags) {
+        let mut s = self.broker.0.lock().unwrap();
+        if s.channel == self.channel {
+            s.stream_files =
+                flags.contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+        }
+    }
     fn on_ready(&mut self) {
         let mut s = self.broker.0.lock().unwrap();
         if s.channel != self.channel {
@@ -291,7 +516,7 @@ impl CliprdrBackend for Backend {
         if let Some(a) = &s.attached {
             a.enabled.send_replace(!a.locked);
         }
-        tracing::info!("UltraRDP Unicode clipboard channel ready");
+        tracing::info!(files = s.stream_files, "UltraRDP clipboard channel ready");
     }
     fn on_request_format_list(&mut self) {
         let s = self.broker.0.lock().unwrap();
@@ -302,7 +527,12 @@ impl CliprdrBackend for Backend {
     fn on_format_list_response(&mut self, ok: bool) {
         // mstsc can reject the advertisement while Cmd+C is still held.
         let mut s = self.broker.0.lock().unwrap();
-        if ok || s.channel != self.channel || !s.active() || s.local.is_none() || s.retries >= 3 {
+        if ok
+            || s.channel != self.channel
+            || !s.active()
+            || (s.local.is_none() && s.files.local.is_none())
+            || s.retries >= 3
+        {
             return;
         }
         s.retries += 1;
@@ -326,28 +556,32 @@ impl CliprdrBackend for Backend {
             return;
         }
         s.invalidate();
-        if formats.iter().any(|f| f.id == TEXT) {
+        if s.stream_files && !s.relay(Message::Clear) {
+            return;
+        }
+        let files = formats.iter().find(|f| {
+            s.stream_files
+                && f.id != TEXT
+                && f.name
+                    .as_ref()
+                    .is_some_and(|n| n.value() == "FileGroupDescriptorW")
+        });
+        if let Some(format) = files.or_else(|| formats.iter().find(|f| f.id == TEXT)) {
+            self.want_format = format.id;
             self.wanted = Arc::downgrade(&s.version);
             drop(s);
             self.fetch();
         }
     }
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        let Some((version, sent)) = self.pending.take() else {
+        let Some((version, TEXT)) = self.take_response() else {
             return;
         };
-        if !sent.load(Ordering::Acquire) {
-            self.pending = Some((version, sent));
-            return;
-        }
         let s = self.broker.0.lock().unwrap();
         if s.channel != self.channel || !s.active() {
             return;
         }
-        if version.strong_count() == 0 {
-            drop(s);
-            self.fetch();
-        } else if !response.is_error() {
+        if version.strong_count() != 0 && !response.is_error() {
             if let Some(text) = decode(response.data()) {
                 s.attached.as_ref().unwrap().to_mac.send_replace(Some(text));
             }
@@ -382,20 +616,107 @@ impl CliprdrBackend for Backend {
             None,
         );
     }
-    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
-        let s = self.broker.0.lock().unwrap();
-        if s.channel == self.channel {
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], lock: Option<u32>) {
+        let Some((version, format)) = self.take_response() else {
+            return;
+        };
+        let mut s = self.broker.0.lock().unwrap();
+        if s.channel != self.channel
+            || !s.active()
+            || !s.stream_files
+            || format == TEXT
+            || version.strong_count() == 0
+            || !valid_offer(files)
+        {
+            return;
+        }
+        let Some(id) = s.id() else {
+            s.detach();
+            return;
+        };
+        if s.relay(Message::Offer(id, files.to_vec())) {
+            s.files.remote = Some(RemoteFiles {
+                id,
+                count: files.len(),
+                lock,
+            });
+        }
+    }
+    fn on_file_contents_request(&mut self, mut r: FileContentsRequest) {
+        let mut s = self.broker.0.lock().unwrap();
+        if s.channel != self.channel {
+            return;
+        }
+        let offer = s.files.local.as_ref().filter(|local| {
+            s.active()
+                && s.stream_files
+                && local.dispatched.load(Ordering::Acquire)
+                && r.data_id.is_none_or(|id| s.files.locks.contains(&id))
+                && valid_request(&r, local.descriptors.len())
+                && s.files.from_mac.len() < FILE_QUEUE
+        });
+        let Some(offer) = offer else {
             s.push(
                 ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_error(
-                    request.stream_id,
+                    r.stream_id,
                 )),
                 None,
             );
+            return;
+        };
+        let original = Pending::new(&r);
+        r.data_id = Some(offer.id);
+        let Some(id) = s.id() else {
+            s.detach();
+            return;
+        };
+        r.stream_id = id;
+        if s.relay(Message::Request(r)) {
+            s.files.from_mac.insert(id, original);
         }
     }
-    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
-    fn on_lock(&mut self, _: LockDataId) {}
-    fn on_unlock(&mut self, _: LockDataId) {}
+    fn on_file_contents_response(&mut self, r: FileContentsResponse<'_>) {
+        let mut s = self.broker.0.lock().unwrap();
+        if s.channel != self.channel || !s.active() {
+            return;
+        }
+        if let Some(original) = s.files.from_windows.remove(&r.stream_id()) {
+            s.relay(Message::Reply(original.reply(r)));
+        }
+    }
+    fn on_lock(&mut self, id: LockDataId) {
+        let mut s = self.broker.0.lock().unwrap();
+        if s.channel == self.channel
+            && s.active()
+            && s.files.locks.len() < 100
+            && s.files
+                .local
+                .as_ref()
+                .is_some_and(|f| f.dispatched.load(Ordering::Acquire))
+        {
+            s.files.locks.insert(id.0);
+        }
+    }
+    fn on_unlock(&mut self, id: LockDataId) {
+        let mut s = self.broker.0.lock().unwrap();
+        if s.channel == self.channel {
+            s.files.locks.remove(&id.0);
+            s.files.from_mac.retain(|_, r| r.lock != Some(id.0));
+        }
+    }
+    fn on_outgoing_locks_cleared(&mut self, ids: &[LockDataId]) {
+        let mut s = self.broker.0.lock().unwrap();
+        if s.channel == self.channel
+            && s.files
+                .remote
+                .as_ref()
+                .and_then(|r| r.lock)
+                .is_some_and(|lock| ids.iter().any(|id| id.0 == lock))
+        {
+            s.invalidate();
+            s.relay(Message::Clear);
+        }
+    }
 }
 
 use crate::clipboard::{begin_local_write, pasteboard, pasteboard_guard};
@@ -477,25 +798,67 @@ fn write_local(text: &str, live: Weak<()>) -> Option<isize> {
 pub async fn desktop(
     to_broker: watch::Sender<Text>,
     mut from_broker: watch::Receiver<Text>,
+    files_tx: mpsc::Sender<Message>,
+    mut files_rx: mpsc::Receiver<Message>,
 ) -> anyhow::Result<()> {
+    use super::{files::Outgoing, incoming::Incoming};
+    let mut incoming = Incoming::new(files_tx.clone());
+    let mut outgoing: Option<Arc<Outgoing>> = None;
     let live = Arc::new(());
     let mut last = tokio::task::spawn_blocking(count).await?;
+    let mut tick = tokio::time::interval(Duration::from_millis(180));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = to_broker.closed() => return Ok(()),
+            msg = files_rx.recv() => {
+                match msg {
+                    None => return Ok(()),
+                    Some(Message::Clear) => {
+                        outgoing=None;
+                        incoming.clear();
+                    },
+                    Some(Message::Offer(id,files)) => {
+                        outgoing=None;
+                        tracing::info!(items=files.len(), "Windows file offer received");
+                        incoming.offer(id, files);
+                    },
+                    Some(Message::Reply(r)) => incoming.reply(r),
+                    Some(Message::Request(req)) => {
+                        let selected=outgoing.clone();
+                        let stream=req.stream_id;
+                        let reply=tokio::task::spawn_blocking(move || selected?.respond(&req)).await?
+                            .unwrap_or_else(||FileContentsResponse::new_error(stream));
+                        if files_tx.send(Message::Reply(reply)).await.is_err(){return Ok(());}
+                    }
+                }
+            }
             r = from_broker.changed() => {
                 if r.is_err() { return Ok(()); }
                 let text = from_broker.borrow_and_update().clone();
                 if let Some(text) = text {
+                    outgoing=None;
+                    incoming.clear();
                     let token = Arc::downgrade(&live);
                     if let Some(now) = tokio::task::spawn_blocking(move || write_local(&text, token)).await? {
                         last = now;
                     }
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(180)) => {
+            _ = tick.tick() => {
                 if let Some((now, text)) = tokio::task::spawn_blocking(move || local_change(last)).await? {
                     last = now;
+                    if incoming.own_change(now) {continue;}
+                    incoming.clear();
+                    outgoing=None;
+                    if text.is_empty() {
+                        if let Some((selection,offer))=tokio::task::spawn_blocking(move || Outgoing::from_pasteboard(now)).await? {
+                            outgoing=Some(selection);
+                            tracing::info!("Mac file offer ready");
+                            if files_tx.send(offer).await.is_err(){return Ok(());}
+                            continue;
+                        }
+                    }
                     if to_broker.send(Some(text)).is_err() { return Ok(()); }
                 }
             }
@@ -548,7 +911,7 @@ mod tests {
     #[test]
     fn no_clipboard_at_login_initial_offer_or_while_locked() {
         let (broker, mut backend, mut rx) = channel();
-        let (guard, incoming) = broker.attach();
+        let (guard, incoming, _files) = broker.attach();
         let enabled = guard.enabled();
         assert!(!*enabled.borrow());
         guard.set_locked(false);
@@ -582,7 +945,7 @@ mod tests {
         let (broker, mut backend, mut rx) = channel();
         backend.on_ready();
         offer(&mut *backend);
-        let (guard, incoming) = broker.attach();
+        let (guard, incoming, _files) = broker.attach();
         guard.set_locked(false);
         offer(&mut *backend);
         assert!(matches!(
@@ -608,7 +971,7 @@ mod tests {
         let (broker, mut old, mut rx) = channel();
         old.on_ready();
         offer(&mut *old);
-        let (before, _) = broker.attach();
+        let (before, _, _) = broker.attach();
         before.set_locked(false);
         before.from_mac("old".into());
         request(&mut *old);
@@ -616,7 +979,7 @@ mod tests {
         assert!(next(&mut rx).is_none());
         assert!(next(&mut rx).is_none());
         assert!(!*before.enabled().borrow());
-        let (after, _) = broker.attach();
+        let (after, _, _) = broker.attach();
         new.on_ready();
         offer(&mut *new);
         after.set_locked(false);
@@ -634,6 +997,140 @@ mod tests {
             matches!(next(&mut rx),Some(ClipboardMessage::SendFormatData(d))
             if decode(d.data()).as_deref() == Some("new"))
         );
+    }
+    fn range(stream_id: u32, data_id: Option<u32>) -> FileContentsRequest {
+        FileContentsRequest {
+            stream_id,
+            data_id,
+            index: 0,
+            position: 0,
+            requested_size: 128,
+            flags: FileContentsFlags::RANGE,
+        }
+    }
+    fn ready_files(backend: &mut dyn CliprdrBackend) {
+        let flags = backend.client_capabilities();
+        assert!(flags.contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED));
+        assert!(flags.contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA));
+        backend.on_process_negotiated_capabilities(flags);
+        backend.on_ready();
+        offer(backend);
+    }
+    fn example_files() -> Vec<FileDescriptor> {
+        vec![FileDescriptor::new("東京.txt".to_owned()).with_file_size(3)]
+    }
+    #[test]
+    fn mac_file_read_requires_the_current_offer_and_lock() {
+        let (broker, mut backend, mut rx) = channel();
+        ready_files(&mut *backend);
+        let (guard, _, mut files) = broker.attach();
+        guard.set_locked(false);
+        guard.from_files(Message::Offer(12, example_files()));
+        assert!(matches!(
+            next(&mut rx),
+            Some(ClipboardMessage::SendInitiateFileCopy(_))
+        ));
+        backend.on_lock(LockDataId(20));
+        backend.on_file_contents_request(range(44, Some(20)));
+        let Message::Request(req) = files.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(req.data_id, Some(12));
+        guard.from_files(Message::Reply(FileContentsResponse::new_data_response(
+            req.stream_id,
+            vec![1, 2, 3],
+        )));
+        assert!(
+            matches!(next(&mut rx), Some(ClipboardMessage::SendFileContentsResponse(r)) if
+            r.stream_id()==44 && r.data()==[1,2,3])
+        );
+        backend.on_file_contents_request(range(44, Some(20)));
+        let Message::Request(stale) = files.try_recv().unwrap() else {
+            panic!()
+        };
+        guard.from_files(Message::Offer(13, example_files()));
+        assert!(matches!(
+            next(&mut rx),
+            Some(ClipboardMessage::SendInitiateFileCopy(_))
+        ));
+        guard.from_files(Message::Reply(FileContentsResponse::new_data_response(
+            stale.stream_id,
+            vec![9],
+        )));
+        assert!(rx.is_empty());
+        backend.on_file_contents_request(range(44, Some(20)));
+        assert!(
+            matches!(next(&mut rx),Some(ClipboardMessage::SendFileContentsResponse(r)) if r.is_error())
+        );
+        assert!(files.is_empty());
+    }
+    #[test]
+    fn remote_file_offer_takes_precedence_and_is_cancelled_by_text() {
+        let (broker, mut backend, mut rx) = channel();
+        ready_files(&mut *backend);
+        let (guard, _, mut files) = broker.attach();
+        guard.set_locked(false);
+        let format = ClipboardFormatId::new(0xc002);
+        backend.on_remote_copy(&[
+            ClipboardFormat::new(TEXT),
+            ClipboardFormat::new(format).with_name(ironrdp_cliprdr::pdu::ClipboardFormatName::new(
+                "FileGroupDescriptorW",
+            )),
+        ]);
+        assert!(matches!(files.try_recv(), Ok(Message::Clear)));
+        assert!(matches!(next(&mut rx),Some(ClipboardMessage::SendInitiatePaste(f)) if f==format));
+        backend.on_remote_file_list(&example_files(), Some(21));
+        let Message::Offer(id, list) = files.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(list.len(), 1);
+        guard.from_files(Message::Request(range(42, Some(id))));
+        let Some(ClipboardMessage::SendFileContentsRequest(req)) = next(&mut rx) else {
+            panic!()
+        };
+        assert_eq!(req.data_id, Some(21));
+        backend.on_file_contents_response(FileContentsResponse::new_data_response(
+            req.stream_id,
+            vec![1, 2, 3],
+        ));
+        assert!(
+            matches!(files.try_recv(),Ok(Message::Reply(r)) if r.stream_id()==42 && r.data()==[1,2,3])
+        );
+        guard.from_files(Message::Request(range(42, Some(id))));
+        let Some(ClipboardMessage::SendFileContentsRequest(stale)) = next(&mut rx) else {
+            panic!()
+        };
+        offer(&mut *backend);
+        assert!(matches!(files.try_recv(), Ok(Message::Clear)));
+        backend.on_file_contents_response(FileContentsResponse::new_data_response(
+            stale.stream_id,
+            vec![9],
+        ));
+        assert!(files.is_empty());
+        guard.from_files(Message::Request(range(42, Some(id))));
+        assert!(matches!(files.try_recv(),Ok(Message::Reply(r)) if r.is_error()));
+    }
+    #[test]
+    fn invalid_file_requests_and_descriptors_never_reach_the_worker() {
+        assert!(!valid_offer(&[]));
+        assert!(!valid_offer(&vec![example_files()[0].clone(); 10_001]));
+        for dir in ["..", "", "/foo", "a/b"] {
+            assert!(!valid_offer(&[
+                FileDescriptor::new("a".to_owned()).with_relative_path(dir.to_owned())
+            ]));
+        }
+        assert!(!valid_offer(&[FileDescriptor::new("🎵".repeat(130))]));
+        assert!(!valid_request(&range(1, None), 0));
+        let mut r = range(1, None);
+        r.requested_size = MAX_CHUNK + 1;
+        assert!(!valid_request(&r, 1));
+        r.requested_size = 4;
+        r.position = u64::MAX;
+        assert!(!valid_request(&r, 1));
+        let p = Pending::new(&range(5, None));
+        assert!(p
+            .reply(FileContentsResponse::new_data_response(2, vec![0; 129]))
+            .is_error());
     }
     #[test]
     fn named_pasteboard_ignores_own_writes_and_concealed_items() {
