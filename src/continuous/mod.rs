@@ -3,6 +3,8 @@
 //! Neither the login agent nor the desktop agent knows the RDP credential.
 mod clip;
 mod display;
+#[cfg(test)]
+pub(crate) use display::new_gfx as test_continuous_gfx;
 mod file_wire;
 mod files;
 mod incoming;

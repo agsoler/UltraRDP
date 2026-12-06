@@ -30,13 +30,13 @@ idle() {
 }
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die 'Run on Apple silicon using a native terminal.'
 cd -P "$(dirname "$0")"
-check_app UltraRDP.app 0.3.2
+check_app UltraRDP.app 0.3.3
 [[ -f macrdp-vhid && ! -L macrdp-vhid && -x macrdp-vhid ]] || die 'Missing or linked helper.'
 codesign --verify --strict macrdp-vhid
 [[ -f configure.sh && ! -L configure.sh ]] || die 'Missing or linked configuration tool.'
 /bin/bash -n configure.sh
 if [[ $# == 1 && "$1" == --check ]]; then
-    echo 'UltraRDP 0.3.2 payload verified. No changes made.'
+    echo 'UltraRDP 0.3.3 payload verified. No changes made.'
     exit 0
 fi
 [[ $EUID == 0 && $# == 0 ]] || die 'Usage: sudo ./upgrade.sh  or  ./upgrade.sh --check'
@@ -69,11 +69,11 @@ case "$previous" in
     0.1.0)
         [[ ! -e "$base/configure.sh" && ! -L "$base/configure.sh" ]] || die 'Unexpected existing configuration tool.'
         ;;
-    0.2.0|0.3.0|0.3.1)
+    0.2.0|0.3.0|0.3.1|0.3.2)
         [[ -f "$base/configure.sh" ]] || die 'Missing installed configuration tool.'
         protected "$base/configure.sh" 755
         ;;
-    *) die 'Upgrade requires an existing UltraRDP 0.1.0, 0.2.0, 0.3.0 or 0.3.1 installation.' ;;
+    *) die 'Upgrade requires an existing UltraRDP 0.1.0, 0.2.0, 0.3.0, 0.3.1 or 0.3.2 installation.' ;;
 esac
 check_app "$dest" "$previous"
 protected "$helper" 755
@@ -84,7 +84,7 @@ idle
 
 # The staging directory is a lock under a verified root-owned directory.
 # Keep the original there until the new app passes verification in /Applications.
-stage="$base/.upgrade-0.3.2"
+stage="$base/.upgrade-0.3.3"
 mkdir -m 700 "$stage" || die 'Check for an interrupted upgrade before retrying.'
 new="$stage/UltraRDP.app"
 old="$stage/previous.app"
@@ -114,7 +114,7 @@ for file in Info.plist _CodeSignature/CodeResources MacOS/UltraRDP; do
     if [[ $file == MacOS/UltraRDP ]]; then mode=755; fi
     install -o root -g wheel -m "$mode" "UltraRDP.app/Contents/$file" "$new/Contents/$file"
 done
-check_app "$new" 0.3.2
+check_app "$new" 0.3.3
 if [[ $previous == 0.1.0 ]]; then
     install -o root -g wheel -m 755 configure.sh "$stage/configure.sh"
     /bin/bash -n "$stage/configure.sh"
@@ -125,12 +125,12 @@ mv -hn "$dest" "$old"
 [[ -d "$old" && ! -e "$dest" && ! -L "$dest" ]] || die 'Unable to move the old application.'
 mv -hn "$new" "$dest"
 [[ ! -L "$dest" && $(stat -f %d:%i "$dest") == "$new_id" ]] || die 'Application swap failed.'
-check_app "$dest" 0.3.2
+check_app "$dest" 0.3.3
 if [[ $previous == 0.1.0 ]]; then
     mv -hn "$stage/configure.sh" "$base/configure.sh"
     [[ ! -e "$stage/configure.sh" ]] || die 'Could not install the configuration tool.'
 fi
 committed=1
-echo 'UltraRDP 0.3.2 is on disk. Existing settings, credentials, driver and jobs are unchanged.'
+echo 'UltraRDP 0.3.3 is on disk. Existing settings, credentials, driver and jobs are unchanged.'
 echo 'Verify Screen Recording and Accessibility for /Applications/UltraRDP.app. Restart the Mac when ready.'
 echo 'For sound and clipboard, edit the Windows profile as described in DEPLOY.md and reconnect.'

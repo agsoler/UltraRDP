@@ -497,7 +497,11 @@ impl CliprdrBackend for Backend {
         "/tmp"
     }
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        // There is no direct access to a Windows drive. With this bit clear,
+        // mstsc omits FileGroupDescriptorW and FileContents for Explorer folders.
+        // Relative names within the selection still travel in the descriptors.
         ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+            | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
             | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
     }
     fn on_process_negotiated_capabilities(&mut self, flags: ClipboardGeneralCapabilityFlags) {
@@ -1007,6 +1011,15 @@ mod tests {
             requested_size: 128,
             flags: FileContentsFlags::RANGE,
         }
+    }
+    #[test]
+    fn request_streamed_folder_descriptors_without_source_drive_access() {
+        let (_, backend, _) = channel();
+        let flags = backend.client_capabilities();
+        assert!(flags.contains(
+            ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+                | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
+        ));
     }
     fn ready_files(backend: &mut dyn CliprdrBackend) {
         let flags = backend.client_capabilities();

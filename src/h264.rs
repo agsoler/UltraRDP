@@ -2091,6 +2091,14 @@ struct FrameTiles<'a> {
 }
 
 impl Gfx {
+    /// A static desktop can generate the same zero render times as a blank
+    /// screen. Allow the first graphics reset, never the later disconnect.
+    pub(crate) fn with_in_place_recovery(mut self) -> Self {
+        self.blank_params.reactivate = true;
+        self.blank_params.max_attempts = 1;
+        self
+    }
+
     /// --multi-monitor: share the connection's adopted monitor layout.
     pub fn with_session_layout(mut self, layout: crate::multi_monitor::SessionLayout) -> Self {
         self.session_layout = layout;
@@ -8391,6 +8399,66 @@ mod tests {
             assert!(*clock >= ready_at, "clock {i} still counts the login");
         }
         assert!(ctx.epoch.elapsed() < gfx.blank_params.arm_delay);
+    }
+
+    #[test]
+    fn continuous_idle_display_reactivates_once_and_never_quits() {
+        // A visible, static mstsc window can acknowledge frames but report
+        // zero render time. Exercise the real continuous-server factory.
+        let mut gfx = crate::continuous::test_continuous_gfx(
+            crate::capture::SharedDesktopSize::new(1920, 1080),
+            Arc::new(AtomicU32::new(0)),
+        );
+        gfx.blank_recovery_enabled = true;
+        assert!(gfx.build_connection_server().is_some());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *gfx.sender.lock().unwrap() = Some(tx);
+        let (w, h) = (64u16, 64u16);
+        let stride = usize::from(w) * 4;
+        let bgra = vec![0u8; stride * usize::from(h)];
+        {
+            let mut guard = gfx.ctx.lock().unwrap();
+            let ctx = guard.as_mut().unwrap();
+            ctx.is_ready = true;
+            ctx.client_supports_avc = true;
+            ctx.surface_id = Some(1);
+            ctx.dims = (w, h);
+            ctx.encoder = Some(Encoder::new(w, h, 30, 1_000_000, 2.0).unwrap());
+            ctx.egfx_acks_seen = true;
+            ctx.egfx_up_to_v10_6 = true;
+            ctx.submitted
+                .store(u64::from(gfx.max_in_flight), Ordering::Relaxed);
+            ctx.shipped.store(0, Ordering::Relaxed);
+        }
+        for (step, reports) in [16, 4, 200].into_iter().enumerate() {
+            {
+                let mut guard = gfx.ctx.lock().unwrap();
+                let ctx = guard.as_mut().unwrap();
+                let now = Instant::now();
+                ctx.first_frame_at = Some(now - Duration::from_secs(18 + 5 * step as u64));
+                ctx.last_nonzero_qoe_at = now - Duration::from_secs(18);
+                ctx.last_blank_recovery_at = now - Duration::from_secs(5);
+                ctx.qoe.zero_streak = reports;
+                ctx.qoe.reports_since_reset = reports;
+                ctx.qoe.zeros_since_reset = reports;
+                ctx.qoe.max_nonzero_streak = 1;
+                ctx.post_attempt_zero_at.clear();
+                if step > 0 {
+                    for seconds in [3, 2, 1, 0] {
+                        ctx.post_attempt_zero_at
+                            .push_back(now - Duration::from_secs(seconds));
+                    }
+                }
+            }
+            assert!(gfx.submit_bgra(&bgra, stride, false, false).unwrap());
+            assert_eq!(gfx.take_reactivate_request().is_some(), step == 0);
+            while let Ok(event) = rx.try_recv() {
+                assert!(
+                    !matches!(event, ServerEvent::Quit(_)),
+                    "idle desktop forced a disconnect at step {step}"
+                );
+            }
+        }
     }
 
     /// The bug (live, 2026-12-01, Windows 10 mstsc): a drop was armed while the

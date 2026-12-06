@@ -80,6 +80,7 @@ pub fn new_gfx(size: SharedDesktopSize, link_rtt_ms: Arc<AtomicU32>) -> Gfx {
         Arc::new(AtomicU64::new(0)),
         link_rtt_ms,
     )
+    .with_in_place_recovery()
 }
 
 pub struct Display {
