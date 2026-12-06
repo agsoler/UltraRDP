@@ -1202,6 +1202,44 @@ impl RdpServerDisplay for CaptureDisplay {
 }
 
 impl CaptureDisplay {
+    /// The continuous worker owns capture only. The broker owns EGFX, the
+    /// cursor and the fixed desktop dimensions across console transitions.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn worker_updates(
+        size: SharedDesktopSize,
+        display_id: u32,
+        owns_display: bool,
+    ) -> Result<macos::ScreenCaptureUpdates> {
+        let (width, height) = size.get();
+        macos::ScreenCaptureUpdates::start(
+            width,
+            height,
+            60,
+            Some(display_id),
+            1.0,
+            false,
+            None,
+            KeyframeOnChange {
+                enabled: false,
+                change_pct: 0,
+                click_pct: 0,
+                click_window: Duration::ZERO,
+            },
+            None,
+            0,
+            false,
+            None,
+            true, // SCK preserves aspect ratio and sets size.letterbox for input.
+            false,
+            size,
+            PendingResize::new(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Some(owns_display),
+        )
+        .await
+    }
+
     /// Queues a live resize. With --multi-monitor it also queues the
     /// single-monitor layout, so an earlier multi-monitor layout still
     /// waiting on the debounce can't be applied with this size.
@@ -1796,6 +1834,7 @@ impl CaptureDisplay {
                 self.pending_resize.clone(),
                 self.suppress_next_adopt.clone(),
                 self.live_pointer_scale(),
+                None,
             )
             .await
             .map_err(screen_recording_denied)?,
@@ -1822,6 +1861,17 @@ impl CaptureDisplay {
 /// Pure rect math (no platform deps) — lives at file scope so it is
 /// unit-tested on every target; `mod macos` reaches it via `use super::*`.
 const MAX_BITMAP_UPDATE_PIXELS: u32 = 1280 * 720;
+
+/// A single patch from the current pixel buffer covers all the clipped
+/// damage, including any gaps between rectangles, without tearing.
+#[cfg(any(target_os = "macos", test))]
+fn damage_bounds(rects: &[(u16, u16, u16, u16)]) -> Option<(u16, u16, u16, u16)> {
+    let (x, y, right, bottom) = rects
+        .iter()
+        .map(|&(x, y, w, h)| (x, y, x + w, y + h))
+        .reduce(|(x, y, r, b), (x2, y2, r2, b2)| (x.min(x2), y.min(y2), r.max(r2), b.max(b2)))?;
+    Some((x, y, right - x, bottom - y))
+}
 
 /// Decide the capture scaling mode from the configured session size vs the
 /// display's `native` (points) and `backing` (HiDPI pixels) sizes. Pure (no
@@ -2275,7 +2325,9 @@ pub(crate) mod macos {
         // every tick in that case; the upstream encoder's framebuffer diff
         // then keeps the actual bandwidth reasonable.
         force_full_frame: bool,
-        cursor: CursorState,
+        // None for the local, raw worker stream. In particular, do not
+        // construct a CGEventSource in the protected login session.
+        cursor: Option<CursorState>,
         /// Last time the cursor shape was polled (`None` = never → poll
         /// immediately so the client gets its initial pointer). Each poll is a
         /// synchronous `SLSGetGlobalCursorData` WindowServer IPC sitting inline
@@ -2630,6 +2682,7 @@ pub(crate) mod macos {
             pending_resize: PendingResize,
             suppress_next_adopt: Arc<AtomicBool>,
             live_pointer_scale: Option<(Arc<std::sync::atomic::AtomicU32>, f64)>,
+            worker_owns_display: Option<bool>,
         ) -> Result<Self> {
             let display = match target_display_id {
                 Some(id) => find_sck_display(id).await?,
@@ -2802,8 +2855,15 @@ pub(crate) mod macos {
                 cursor_scale,
                 "cursor pointer scaling"
             );
-            let cursor =
-                CursorState::new(desktop_size.clone(), display.display_id(), cursor_scale)?;
+            let cursor = if worker_owns_display.is_some() {
+                None
+            } else {
+                Some(CursorState::new(
+                    desktop_size.clone(),
+                    display.display_id(),
+                    cursor_scale,
+                )?)
+            };
             let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
 
             // Reset the cross-connection suppress flag — the `Arc<AtomicBool>`
@@ -2820,7 +2880,7 @@ pub(crate) mod macos {
             Ok(Self {
                 stream,
                 display_id: display.display_id(),
-                follows_virtual_display: target_display_id.is_some(),
+                follows_virtual_display: worker_owns_display.unwrap_or(target_display_id.is_some()),
                 size_px: (u32::from(width), u32::from(height)),
                 stream_config: config,
                 pending: std::collections::VecDeque::new(),
@@ -3252,21 +3312,20 @@ pub(crate) mod macos {
                 let poll_due = self
                     .last_cursor_poll
                     .is_none_or(|t| t.elapsed() >= CURSOR_POLL_INTERVAL);
-                if poll_due {
+                if let Some(cursor) = self.cursor.as_mut().filter(|_| poll_due) {
                     self.last_cursor_poll = Some(Instant::now());
                     if let Some((cell, multiplier)) = self.live_pointer_scale.as_ref() {
                         let scale = cell.load(Ordering::Relaxed);
                         if scale != self.applied_pointer_scale {
                             self.applied_pointer_scale = scale;
-                            self.cursor
-                                .set_scale(multiplier.clamp(0.1, 8.0) * f64::from(scale));
+                            cursor.set_scale(multiplier.clamp(0.1, 8.0) * f64::from(scale));
                             tracing::info!(
                                 pointer_ui_scale = scale,
                                 "resending the pointer at a new scale"
                             );
                         }
                     }
-                    let mut cursor_updates = self.cursor.poll();
+                    let mut cursor_updates = cursor.poll();
                     if !cursor_updates.is_empty() {
                         let first = cursor_updates.remove(0);
                         for u in cursor_updates.into_iter().rev() {
@@ -3647,6 +3706,19 @@ pub(crate) mod macos {
                         .collect(),
                     _ => vec![(0, 0, pb_width, pb_height)],
                 };
+
+                // The local worker sends one atomic patch per sample. The
+                // legacy RDP strip limit would expose a partially painted
+                // first desktop and trigger several encodes per SCK frame.
+                if self.cursor.is_none() {
+                    if let Some((x, y, w, h)) = super::damage_bounds(&rects) {
+                        if let Some(update) = rect_update(src, stride_bytes, x, y, w, h) {
+                            self.seeded = true;
+                            return Ok(Some(update));
+                        }
+                    }
+                    continue;
+                }
 
                 // Split oversized rects into strips so each BitmapUpdate stays
                 // within the size mstsc will render (see split_strips). No-op
@@ -4290,6 +4362,21 @@ mod tests {
         assert!(sck_needs_frame_cap(60, 120.0));
         assert!(sck_needs_frame_cap(15, 60.0));
         assert!(sck_needs_frame_cap(60, 0.0));
+    }
+
+    #[test]
+    fn worker_damage_is_a_single_bounded_patch() {
+        assert_eq!(damage_bounds(&[]), None);
+        let full = (0, 0, 3038, 1520);
+        assert_eq!(damage_bounds(&[full]), Some(full));
+        assert_eq!(
+            damage_bounds(&[(3000, 1500, 38, 20), (4, 6, 7, 8), (50, 100, 10, 10)]),
+            Some((4, 6, 3034, 1514))
+        );
+        assert_eq!(
+            damage_bounds(&[(0, 0, 1, 1), (3037, 1519, 1, 1)]),
+            Some(full)
+        );
     }
 
     #[test]

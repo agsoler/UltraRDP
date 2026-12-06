@@ -1,0 +1,5 @@
+packaging/*.rdp text eol=crlf
+packaging/*.sh text eol=lf
+packaging/macrdp-vhid/*.sh text eol=lf
+packaging/ultrardp/*.sh text eol=lf
+packaging/ultrardp/*.rdp text eol=crlf

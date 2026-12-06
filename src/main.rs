@@ -22,6 +22,10 @@ mod capture_multi;
 mod clipboard;
 mod clipboard_rich;
 mod conn_hooks;
+#[cfg(target_os = "macos")]
+mod continuous;
+#[cfg(target_os = "macos")]
+mod login_window;
 #[cfg(test)]
 mod conn_test;
 mod cursor;
@@ -3203,6 +3207,10 @@ fn spawn_autodetect_ticker(
 }
 
 async fn async_main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--continuous")) {
+        return continuous::start().await;
+    }
     let mut args = Args::parse();
     // Where the auth-status file goes for the controller (#266): beside the
     // config file when there is one, else the default config directory.

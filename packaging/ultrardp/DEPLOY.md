@@ -1,0 +1,99 @@
+# Deploy UltraRDP 0.1.0
+
+This is an unsupported personal build for one Apple silicon Mac, one local user and a trusted /24 LAN. Use it at your own risk. The installer adds a privileged login worker and a virtual input driver service. **Anyone with the RDP password can control the unlocked Mac.** Disconnecting does not lock it. Lock the Mac before you leave. Never forward this port to the Internet.
+
+## 1. Check the Mac and keep a way back in
+
+- Use a native arm64 Terminal and an administrator account. The deployment target is macOS 15. Testing was on macOS 27.2. Use Windows mstsc with H.264 support.
+- Keep a physical keyboard and display, SSH or working Screen Sharing for recovery. Back up the Mac first. Leave automatic login off to test the login window. With FileVault enabled the encrypted preboot screen requires separate unlock before these services can start.
+- Reserve the Mac's LAN IPv4 address. Both machines must share its first three octets. Choose an unused TCP port from 1024 through 65535. The default is 3393. Restrict inbound access to trusted clients with your network firewall.
+- This release assumes a dedicated Mac. Stop other virtual display and RDP servers for testing. If you already have Karabiner-Elements, its daemon or another virtual HID installation, **stop here**. Installing a second manager can disrupt an existing setup. The supplied driver installer replaces existing vendor files.
+- Do not run the old macrdp installers, start the app from Finder or enable a second listener. Use the scripts from the release zip.
+
+## 2. Download and verify
+
+Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.1.0) in one empty folder and change to that folder in Terminal.
+
+- `UltraRDP-0.1.0-arm64.zip`
+- `Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg`
+- `SHA256SUMS`
+
+```sh
+shasum -a 256 -c SHA256SUMS
+pkgutil --check-signature Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg
+ditto -x -k UltraRDP-0.1.0-arm64.zip .
+cd UltraRDP-0.1.0-arm64
+./install.sh --check
+```
+
+Both files must report OK. Verify the driver's trusted installer signature from Fumihiko Takayama, team **G43BCU2T37**. The app and helper are locally ad hoc signed, without Apple notarization. Checksums verify file integrity and the local signature checks detect changes. Neither proves the publisher's identity. Inspect the scripts and source first. If macOS blocks a file, review the specific warning in Privacy & Security. Do not disable Gatekeeper or SIP. Build from reviewed source if you prefer.
+
+## 3. Install the driver and the server
+
+From the extracted directory, install the unmodified vendor package. Run the activation command as the logged-in user.
+
+```sh
+sudo installer -pkg ../Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg -target /
+/Applications/.Karabiner-VirtualHIDDevice-Manager.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Manager activate
+```
+
+Approve **Karabiner-DriverKit-VirtualHIDDevice** in **System Settings → General → Login Items & Extensions → Driver Extensions**. The activation command may wait for that approval. Check `systemextensionsctl list` for **activated enabled**. Package 8.9.0 contains extension 1.8.0.
+
+Run the following in Terminal as the intended user. Replace the example address with the Mac's assigned LAN address. `id -un` prints the Mac short name. The last argument is optional.
+
+```sh
+id -un
+sudo ./install.sh "$(id -un)" 10.42.7.20 3393
+```
+
+Enter your Mac administrator password at sudo, then set a separate, unique RDP password of at least 12 characters. The server stores it as plaintext in a mode 0600 file inside the service account's mode 0700 folder. Protect backups accordingly. The script refuses an existing installation. It does not enable automatic login or add firewall exceptions.
+
+In **System Settings → Privacy & Security**, add `/Applications/UltraRDP.app` with **+** and **Command+Shift+G** in both **Screen & System Audio Recording** and **Device Control and Data Access** (called **Accessibility** on some versions). Enable both switches. Allow local network and incoming connections if macOS asks and you trust the network.
+
+## 4. Test the first boot
+
+Save work and restart with the recovery path available. In a separate trusted SSH connection you can check the listener and the server-generated certificate after startup.
+
+```sh
+sudo lsof -nP -iTCP:3393 -sTCP:LISTEN
+sudo openssl x509 -in '/Library/Application Support/UltraRDP/broker/cert.pem' -noout -fingerprint -sha256
+sudo openssl x509 -in '/Library/Application Support/UltraRDP/broker/cert.pem' -noout -fingerprint -sha1
+```
+
+1. Copy `UltraRDP.rdp` to Windows. Edit it as text. Replace `mac-host.local` with the Mac's name or address, `3393` with your port and `\operator` with a backslash followed by the Mac short name. It contains no saved password.
+2. Open the profile. Compare the certificate thumbprint with the matching algorithm above before trusting it. Use your **RDP password** for Windows authentication.
+3. At the Mac login window, use your **Mac password**. The original login display is scaled inside a 3038 × 1520 window. A short pause is expected while the desktop takes over. The window should stay open.
+4. Check pointing, dragging, typing, keyboard layout and reconnecting. The login handler maps Unicode events using a US layout. Check punctuation if using another layout. The desktop uses a matching display or creates a virtual one. There is no dynamic resolution switching.
+
+## 5. Diagnose or remove
+
+Configuration lives in `/Library/Application Support/UltraRDP/server.conf`. Its three lines are the short name, IPv4 address and port. Leave the account name unchanged after installation since ownership and the desktop agent depend on it. To change an address or port use `sudoedit` on this file and restart. Keep it owned by root with mode 0644.
+
+```sh
+systemextensionsctl list
+sudo launchctl print system/local.ultrardp.broker
+sudo launchctl print system/local.ultrardp.driver
+sudo tail -n 20 "/Library/Application Support/UltraRDP/"{broker,driver,login,desktop}.log
+```
+
+| Symptom | What to check |
+| --- | --- |
+| No listener | Confirm the reserved address, firewall, password file permissions and broker log. A bind failure before DHCP completes can clear on the next launchd retry. |
+| No picture or control | Check both privacy grants for the installed app, the driver state and login log. The login picture waits for both devices. The worker retries stalled startup. |
+| Black screen on reconnect | Close the client fully and reconnect. Automatic blank-screen recovery is off because zero rendering times sometimes disconnected a working client. |
+| Authentication temporarily blocked | Stop probing the port and wait for the lockout to expire. Incomplete handshakes count towards it. |
+| Failed installation | Review the error. Use the matching uninstaller before retrying. It checks the receipt and refuses an unrelated installation. |
+
+The four jobs are `local.ultrardp.broker` and `local.ultrardp.driver` under `/Library/LaunchDaemons`, plus `local.ultrardp.login` and `local.ultrardp.desktop` under `/Library/LaunchAgents`. The network process runs as `_ultrardp`. The login worker and driver run as root. The desktop runs as the selected user. The helper lives at `/Library/PrivilegedHelperTools/macrdp-vhid`. The state directory contains the private credential, generated certificate, key, sockets, receipt and logs. Check log sizes during extended use.
+
+To remove UltraRDP, switch to a local console or SSH and run `sudo ./uninstall.sh` from the extracted release. This stops remote access and removes the app, helper, jobs, service account and private state, including credentials. Revoke the macOS privacy grants and remove the Windows profile. The driver stays installed.
+
+Only if no other software uses the driver, run the vendor's deactivation script as the console user. Approve removal and restart if prompted.
+
+```sh
+cd '/Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/scripts/uninstall'
+/bin/bash deactivate_driver.sh
+systemextensionsctl list
+```
+
+After confirming deactivation, return to the same directory and run `sudo /bin/bash remove_files.sh` and `sudo pkgutil --forget org.pqrs.Karabiner-DriverKit-VirtualHIDDevice`. These are separate vendor components. Never manually delete macOS-managed system extensions.
