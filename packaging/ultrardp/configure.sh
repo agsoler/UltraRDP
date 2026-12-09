@@ -57,11 +57,13 @@ else
        -f "$secret" && ! -L "$secret" && $(stat -f %u:%Lp "$secret") == "$svc:600" ]] ||
         die 'Unexpected broker or password file permissions.'
     unset pass again
-    IFS= read -r -s -p 'New RDP password (12-4095 bytes): ' pass </dev/tty
+    IFS= read -r -s -p 'New RDP password (at least 9 characters): ' pass </dev/tty
     printf '\n'
     IFS= read -r -s -p 'Confirm RDP password: ' again </dev/tty
     printf '\n'
-    [[ "$pass" == "$again" && ${#pass} -ge 12 && ${#pass} -le 4095 && "$pass" != *$'\r'* ]] ||
+    [[ "$pass" == "$again" && ${#pass} -le 4095 && "$pass" != *$'\r'* ]] &&
+        (export LC_ALL=en_US.UTF-8; [[ ${#pass} -ge 9 ]]) &&
+        /usr/bin/iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 <<< "$pass" ||
         die 'Passwords differ or are outside the supported range.'
     printf '%s\n' "$pass" > "$tmp"
     unset pass again

@@ -2,7 +2,7 @@
 
 **One Windows Remote Desktop window from Mac login to desktop.** A personal fork of [macrdp](https://github.com/clintcan/macrdp) for a headless Apple silicon Mac on a trusted LAN.
 
-[Download the release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.4) · [Deployment and removal](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.4/packaging/ultrardp/DEPLOY.md) · [Original macrdp documentation](https://github.com/agsoler/UltraRDP/blob/ultrardp/README.macrdp.md)
+[Download the release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.5) · [Deployment and removal](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.5/packaging/ultrardp/DEPLOY.md) · [Original macrdp documentation](https://github.com/agsoler/UltraRDP/blob/ultrardp/README.macrdp.md)
 
 > **Shared as-is, without warranty or public support.** You're welcome to use, modify and redistribute it under the licences below. I built it for my own machine. Your mileage may vary. There is no update schedule, compatibility promise or commitment to review issues or patches.
 
@@ -18,21 +18,21 @@ A dedicated, unprivileged process owns the TLS/NLA connection and H.264 stream. 
 | Identity | One local Mac account. A separate RDP password protects the connection. |
 | At login | Display, pointer and keyboard. Audio and clipboard sharing start after sign-in. |
 | Desktop audio | Play Mac system sound on Windows. Microphone forwarding is disabled. |
-| Clipboard | Copy Unicode text, files and folders in either direction. Windows-to-Mac files require a [private staging directory](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.4/packaging/ultrardp/DEPLOY.md#file-copy-and-paste). Copying a file or folder in Windows starts the transfer immediately, even if you never paste. Image files work as files. Raw clipboard images, rich text and drive redirection are disabled. |
+| Clipboard | Copy Unicode text, files and folders in either direction. Windows-to-Mac files require a [private staging directory](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.5/packaging/ultrardp/DEPLOY.md#file-copy-and-paste). Copying a file or folder in Windows starts the transfer immediately, even if you never paste. Image files work as files. Raw clipboard images, rich text and drive redirection are disabled. |
 
-**Tested on one headless Mac Studio running macOS 27.2.** UltraRDP 0.3.3 kept the same Windows Remote Desktop window open from the first login after a reboot through to the desktop. We also unlocked the Mac in that session and from a new connection to the locked desktop. See the [test procedure and known limitation](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.4/packaging/ultrardp/DEPLOY.md#check-lock-and-unlock).
+**Tested on one headless Mac Studio running macOS 27.2.** UltraRDP 0.3.3 kept the same Windows Remote Desktop window open from the first login after a reboot through to the desktop. We also unlocked the Mac in that session and from a new connection to the locked desktop. See the [test procedure and known limitation](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.5/packaging/ultrardp/DEPLOY.md#check-lock-and-unlock).
 
 **This installs privileged software.** The installer writes your account, IP and port to a local configuration file. The app and helper are ad hoc signed. The driver is the original vendor package. Keep independent recovery access. FileVault preboot unlock is outside the scope of this server.
 
-**Display sleep.** If the Mac's display sleeps while you are connected, move the pointer or press Shift in the RDP window. UltraRDP 0.3.4 requests a wake and refreshes the H.264 picture when capture resumes. A locked Mac still requires your Mac password. [Check recovery in the same window](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.4/packaging/ultrardp/DEPLOY.md#check-display-sleep-recovery).
+**Display sleep.** If the Mac's display sleeps while you are connected, move the pointer or press Shift in the RDP window. UltraRDP 0.3.4 requests a wake and refreshes the H.264 picture when capture resumes. A locked Mac still requires your Mac password. [Check recovery in the same window](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.5/packaging/ultrardp/DEPLOY.md#check-display-sleep-recovery).
 
 **Static desktops.** A still picture can look like a stalled video stream. The installer keeps the separate automatic blank-screen reset disabled. If a new connection stays blank, close the client window and reconnect.
 
 ## Change settings
 
-**Upgrading from 0.3.3?** Keep your existing Windows profile. Display wake requires no client changes. If an older profile has sound and clipboard disabled, set `audiomode:i:0` and `redirectclipboard:i:1` in your `.rdp` file and reconnect. [Configure and test sound and clipboard sharing](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.4/packaging/ultrardp/DEPLOY.md#sound-and-clipboard).
+**Upgrading?** Keep your existing Windows profile. UltraRDP 0.3.5 lowers the RDP password minimum to nine characters and names the Broker, Login and Desktop jobs in macOS Background App Activity. If an older profile has sound and clipboard disabled, set `audiomode:i:0` and `redirectclipboard:i:1` in your `.rdp` file and reconnect. [Configure and test sound and clipboard sharing](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.5/packaging/ultrardp/DEPLOY.md#sound-and-clipboard).
 
-Edit `desktopwidth` and `desktopheight` in the Windows `.rdp` file and reconnect. The size stays constant from login through the desktop. To change the separate RDP password on the Mac, run `sudo "/Library/Application Support/UltraRDP/configure.sh" password` and restart the broker from SSH or a local console. See [password and display instructions](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.4/packaging/ultrardp/DEPLOY.md#change-the-rdp-password).
+Edit `desktopwidth` and `desktopheight` in the Windows `.rdp` file and reconnect. The size stays constant from login through the desktop. To change the separate RDP password on the Mac, run `sudo "/Library/Application Support/UltraRDP/configure.sh" password` and restart the broker from SSH or a local console. See [password and display instructions](https://github.com/agsoler/UltraRDP/blob/ultrardp-0.3.5/packaging/ultrardp/DEPLOY.md#change-the-rdp-password).
 
 ## Build from source
 
@@ -49,7 +49,7 @@ bash packaging/macrdp-vhid/build.sh
 bash packaging/ultrardp/package.sh
 ```
 
-The output is `target/UltraRDP-0.3.4-arm64.zip` with a default Cargo target directory. Packaging expects a fresh output folder. The independent [driver package](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/blob/a6c894ee08af4a4d3502ff73377cd22f0f058655/dist/Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg) is a separate release asset. The underlying executable still reports macrdp 0.15.0. Use the app bundle version to identify UltraRDP.
+The output is `target/UltraRDP-0.3.5-arm64.zip` with a default Cargo target directory. Packaging expects a fresh output folder. The independent [driver package](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/blob/a6c894ee08af4a4d3502ff73377cd22f0f058655/dist/Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg) is a separate release asset. The underlying executable still reports macrdp 0.15.0. Use the app bundle version to identify UltraRDP.
 
 ## Credit and licences
 

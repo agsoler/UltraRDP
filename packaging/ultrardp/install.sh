@@ -29,6 +29,8 @@ codesign --verify --strict "$app"
 codesign --verify --strict macrdp-vhid
 [[ -f configure.sh && ! -L configure.sh ]] || die 'Missing or linked configuration tool.'
 /bin/bash -n configure.sh
+[[ -f launch-ultrardp.sh && ! -L launch-ultrardp.sh ]] || die 'Missing or linked launcher.'
+/bin/sh -n launch-ultrardp.sh
 if [[ $# == 1 && "$1" == --check ]]; then
     echo 'Bundle, executable, helper and code signatures verified. No installation changes.'
     exit 0
@@ -87,11 +89,14 @@ done
 (( svc >= 300 )) || die 'No available service UID.'
 printf 'This grants remote control of the login screen and the unlocked desktop.\nUse a unique RDP password. Do not reuse your Mac password.\n'
 unset pass again
-IFS= read -r -s -p 'New RDP password (12-4095 bytes): ' pass </dev/tty
+IFS= read -r -s -p 'New RDP password (at least 9 characters): ' pass </dev/tty
 printf '\n'
 IFS= read -r -s -p 'Confirm RDP password: ' again </dev/tty
 printf '\n'
-[[ "$pass" == "$again" && ${#pass} -ge 12 && ${#pass} -le 4095 && "$pass" != *$'\r'* ]] || die 'Passwords differ or are outside the supported range.'
+[[ "$pass" == "$again" && ${#pass} -le 4095 && "$pass" != *$'\r'* ]] &&
+    (export LC_ALL=en_US.UTF-8; [[ ${#pass} -ge 9 ]]) &&
+    /usr/bin/iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 <<< "$pass" ||
+    die 'Passwords differ or are outside the supported range.'
 unset again
 
 mkdir -m 755 "$base"
@@ -115,6 +120,12 @@ shasum -a 256 macrdp-vhid | awk '{print $1}' > "$base/helper.sha256"
 install -o root -g wheel -m 755 macrdp-vhid "$helpers/macrdp-vhid"
 codesign --verify --strict "$dest"
 codesign --verify --strict "$helpers/macrdp-vhid"
+mkdir -m 755 "$base/launchers"
+chown root:wheel "$base/launchers"
+job_names=(Broker Login Desktop)
+for name in "${job_names[@]}"; do
+    install -o root -g wheel -m 755 launch-ultrardp.sh "$base/launchers/UltraRDP $name"
+done
 for f in "$dest/$exe" "$helpers/macrdp-vhid"; do
     [[ $(stat -f %u:%g:%Lp "$f") == 0:0:755 ]] || die "Incorrect executable mode: $f"
 done
@@ -147,7 +158,8 @@ chmod 644 "$base/server.conf"
    $(stat -f %u:%Lp "$base/desktop") == "$uid:711" ]] || die 'Runtime ownership or permissions failed verification.'
 
 for role in broker driver login desktop; do
-    args="<string>$dest/$exe</string><string>--continuous</string><string>$role</string>"
+    name="$(printf '%s' "$role" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')"
+    args="<string>$base/launchers/UltraRDP $name</string><string>--continuous</string><string>$role</string>"
     keep='<true/>'
     extra=''
     owner=root

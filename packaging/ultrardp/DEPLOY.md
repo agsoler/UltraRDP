@@ -1,22 +1,24 @@
-# Deploy UltraRDP 0.3.4
+# Deploy UltraRDP
+
+UltraRDP 0.3.5 accepts RDP passwords of at least nine characters and gives its three startup jobs distinct names in Background App Activity.
 
 This is an unsupported personal build for one Apple silicon Mac, one local user and a trusted /24 LAN. Use it at your own risk. The installer adds a privileged login worker and a virtual input driver service. **Anyone with the RDP password can control the unlocked Mac.** Disconnecting does not lock it. Lock the Mac before you leave. Never forward this port to the Internet.
 
-## Upgrade from 0.1.0, 0.2.0, 0.3.0, 0.3.1, 0.3.2 or 0.3.3
+## Upgrade from 0.1.0 through 0.3.4
 
-Keep SSH or a local console available. Download the [0.3.4 zip and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.4) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
+Keep SSH or a local console available. Download the [0.3.5 ZIP and SHA256SUMS](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.5) to an empty folder. The existing driver and helper stay in place. Review the signing notes in section 2. Close the RDP connection, leave the Mac signed in and run these commands from that folder on the Mac.
 
 ```sh
-grep '  UltraRDP-0.3.4-arm64.zip$' SHA256SUMS | shasum -a 256 -c - &&
-ditto -x -k UltraRDP-0.3.4-arm64.zip . &&
-cd UltraRDP-0.3.4-arm64 &&
+grep '  UltraRDP-0.3.5-arm64.zip$' SHA256SUMS | shasum -a 256 -c - &&
+ditto -x -k UltraRDP-0.3.5-arm64.zip . &&
+cd UltraRDP-0.3.5-arm64 &&
 ./upgrade.sh --check &&
 sudo ./upgrade.sh
 ```
 
-Stop if verification fails. The upgrade checks the installed version and helper, replaces the app and preserves your password, certificate, account, settings and startup jobs. It keeps the configuration command installed by 0.2.0 and adds it for 0.1.0. Running processes stay on the previous version until restart.
+Stop if verification fails. The upgrade checks the installed version and helper, replaces the app and updates the password command. It preserves your password, certificate, account and server settings. It adds named launchers to standard startup jobs and preserves custom startup commands. Running processes stay on the previous version until restart.
 
-The app identifier is unchanged, but macOS may still tie privacy grants to the old binary. Refresh the existing entry in both panes listed in section 3. If necessary, select UltraRDP, click **−**, then add the installed copy again with **+**. Save work and restart the Mac. Keep your existing 0.3.3 Windows profile. For older profiles, check [Sound and clipboard](#sound-and-clipboard). After reconnecting, [test recovery from display sleep](#check-display-sleep-recovery).
+The app identifier is unchanged, but macOS may still tie privacy grants to the old binary. Refresh the existing entry in both panes listed in section 3. If necessary, select UltraRDP, click **−**, then add the installed copy again with **+**. Save work and restart the Mac. Keep your existing Windows profile. For older profiles, check [Sound and clipboard](#sound-and-clipboard). After reconnecting, [test recovery from display sleep](#check-display-sleep-recovery).
 
 ## 1. Check the Mac and keep a way back in
 
@@ -28,17 +30,17 @@ The app identifier is unchanged, but macOS may still tie privacy grants to the o
 
 ## 2. Download and verify
 
-Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.4) in one empty folder and change to that folder in Terminal.
+Put these three assets from the [release](https://github.com/agsoler/UltraRDP/releases/tag/ultrardp-0.3.5) in one empty folder and change to that folder in Terminal.
 
-- `UltraRDP-0.3.4-arm64.zip`
+- `UltraRDP-0.3.5-arm64.zip`
 - `Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg`
 - `SHA256SUMS`
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 pkgutil --check-signature Karabiner-DriverKit-VirtualHIDDevice-8.9.0.pkg
-ditto -x -k UltraRDP-0.3.4-arm64.zip .
-cd UltraRDP-0.3.4-arm64
+ditto -x -k UltraRDP-0.3.5-arm64.zip .
+cd UltraRDP-0.3.5-arm64
 ./install.sh --check
 ```
 
@@ -62,13 +64,15 @@ id -un
 sudo ./install.sh "$(id -un)" 10.42.7.20 3393 auto
 ```
 
-Enter your Mac administrator password at sudo, then set a separate, unique RDP password of 12 to 4095 UTF-8 bytes on one line. The server stores it as plaintext in a mode 0600 file inside the service account's mode 0700 folder. Protect backups accordingly. The script refuses an existing installation. It does not enable automatic login or add firewall exceptions.
+Enter your Mac administrator password at sudo, then set a separate, unique RDP password on one line. Use at least nine characters and at most 4,095 UTF-8 bytes. The server stores it as plaintext in a mode 0600 file inside the service account's mode 0700 folder. Protect backups accordingly. The script refuses an existing installation. It does not enable automatic login or add firewall exceptions.
 
 In **System Settings → Privacy & Security**, add `/Applications/UltraRDP.app` with **+** and **Command+Shift+G** in both **Screen & System Audio Recording** and **Device Control and Data Access** (called **Accessibility** on some versions). Enable both switches. Allow local network and incoming connections if macOS asks and you trust the network.
 
 ## 4. Test the first boot
 
 Save work and restart with the recovery path available. In a separate trusted SSH connection you can check the listener and the server-generated certificate after startup.
+
+Under **System Settings → General → Login Items & Extensions**, Background App Activity identifies the network listener as **UltraRDP Broker**, the pre-login session as **UltraRDP Login**, and the signed-in session as **UltraRDP Desktop**. Keep all three enabled for the login-to-desktop handoff. macOS may keep an old UltraRDP entry in the list after an upgrade.
 
 ```sh
 sudo lsof -nP -iTCP:3393 -sTCP:LISTEN
@@ -100,7 +104,7 @@ If the picture stays frozen, compare `pmset -g log` with the timestamps in `/Lib
 
 ## Sound and clipboard
 
-The 0.3.4 Windows profile enables Mac sound playback and two-way clipboard sharing after sign-in. During redirected playback UltraRDP mutes the Mac's default output if it has a mute switch. Control listening volume in Windows. A normal disconnect restores the previous mute state. If the app is forcibly killed, you may need to unmute the Mac manually. The pre-login worker has no access to either channel's desktop content. You still type your Mac password at the login screen.
+The bundled Windows profile enables Mac sound playback and two-way clipboard sharing after sign-in. During redirected playback UltraRDP mutes the Mac's default output if it has a mute switch. Control listening volume in Windows. A normal disconnect restores the previous mute state. If the app is forcibly killed, you may need to unmute the Mac manually. The pre-login worker has no access to either channel's desktop content. You still type your Mac password at the login screen.
 
 To update an existing profile, close Remote Desktop, open the `.rdp` file in a text editor and replace the matching lines. Add any missing line once. Save and reconnect.
 
@@ -143,7 +147,7 @@ The link carries file contents and relative names. It does not preserve all file
 
 ## Change the RDP password
 
-From SSH or a local Mac console, run the following. Enter the Mac administrator password at the sudo prompt if asked. Type the new, separate RDP password twice when prompted. Use 12 to 4095 UTF-8 bytes on a single line. Input stays hidden. The restart disconnects any active RDP session. It leaves your Mac login password, display settings and certificate intact.
+From SSH or a local Mac console, run the following. Enter the Mac administrator password at the sudo prompt if asked. Type the new, separate RDP password twice when prompted. Use at least nine characters and at most 4,095 UTF-8 bytes on one line. Input stays hidden. The restart disconnects any active RDP session. It leaves your Mac login password, display settings and certificate intact.
 
 ```sh
 sudo '/Library/Application Support/UltraRDP/configure.sh' password &&

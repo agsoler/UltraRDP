@@ -261,8 +261,8 @@ async fn serve(base: &Path, user: u32) -> Result<()> {
     let state = base.join("broker");
     let secret = crate::read_password_file(&state.join("rdp.secret"))?;
     ensure!(
-        secret.len() >= 12 && !secret.contains(['\r', '\n']),
-        "dedicated RDP password must be a single line of at least 12 bytes"
+        secret.chars().count() >= 9 && !secret.contains(['\r', '\n']),
+        "dedicated RDP password must be a single line of at least 9 characters"
     );
     let tls = crate::make_tls_acceptor(&state, None, None)?;
     let (pictures, frames) = watch::channel(None);

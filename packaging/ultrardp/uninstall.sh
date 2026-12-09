@@ -80,6 +80,11 @@ for dir in "$base"/{desktop,login,broker}; do
 done
 if dscl . -read "/Users/$account" >/dev/null 2>&1; then dscl . -delete "/Users/$account"; fi
 rm -f "$base"/{broker,desktop,login,driver}.log "$base"/{created-helper-dir,helper.sha256,server.conf,configure.sh,transfer-dir,job.tmp}
+launchers="$base/launchers"
+if [[ -d "$launchers" && ! -L "$launchers" && $(stat -f %u:%Lp "$launchers") == 0:755 ]]; then
+    rm -f "$launchers/UltraRDP Broker" "$launchers/UltraRDP Login" "$launchers/UltraRDP Desktop"
+    rmdir "$launchers" 2>/dev/null || true
+fi
 rm "$base/receipt"
 rmdir "$base" || echo 'The state directory contains extra files and was kept.'
 echo 'UltraRDP removed. Revoke its Screen Recording and Accessibility grants in System Settings.'
